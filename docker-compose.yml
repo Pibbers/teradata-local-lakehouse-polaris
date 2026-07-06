@@ -1,0 +1,177 @@
+name: td-local-lakehouse-polaris
+
+# ============================================================
+# Teradata Local Lakehouse using Apache Polaris — Docker Compose
+# ============================================================
+# Start foundation only:   docker compose up -d minio minio-init
+# Start all services:      docker compose up -d
+# Bootstrap Polaris:       docker compose run --rm polaris-setup
+# Teradata database runs externally at TD_HOST (see .env)
+# ============================================================
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+networks:
+  demo-net:
+    driver: bridge
+
+volumes:
+  minio-data:
+  polaris-db-data:
+
+services:
+  # ─── MinIO (S3-compatible object store) ────────────────────
+  minio:
+    image: minio/minio:latest
+    hostname: minio-server
+    networks: [demo-net]
+    restart: unless-stopped
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    logging: *default-logging
+
+  # ─── MinIO bucket initialisation ───────────────────────────
+  minio-init:
+    image: minio/mc:latest
+    networks: [demo-net]
+    container_name: minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mc alias set local http://minio-server:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD}
+        mc ls local/raw     || mc mb local/raw
+        mc ls local/iceberg || mc mb local/iceberg
+        mc anonymous set download local/raw     || true
+        mc anonymous set download local/iceberg || true
+
+  # ─── PostgreSQL (Apache Polaris metadata backend) ───────────
+  polaris-db:
+    image: postgres:15
+    hostname: polaris-db
+    networks: [demo-net]
+    environment:
+      POSTGRES_DB: polaris
+      POSTGRES_USER: "${POLARIS_DB_USER:-polaris}"
+      POSTGRES_PASSWORD: "${POLARIS_DB_PASSWORD:-polaris}"
+    volumes:
+      - polaris-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POLARIS_DB_USER:-polaris}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    logging: *default-logging
+
+  # ─── Apache Polaris (Iceberg REST catalog) ─────────────────
+  polaris:
+    image: apache/polaris:latest
+    platform: linux/amd64
+    hostname: polaris
+    networks: [demo-net]
+    ports:
+      - "8181:8181"   # Iceberg REST Catalog API
+      - "8182:8182"   # Management API + healthcheck
+    environment:
+      # Root admin principal — format: realm,clientId,clientSecret
+      POLARIS_BOOTSTRAP_CREDENTIALS: "default-realm,${POLARIS_ROOT_CLIENT_ID:-root},${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}"
+      # MinIO as S3-compatible storage (Polaris uses this internally to read/write metadata)
+      AWS_ACCESS_KEY_ID: "${MINIO_ROOT_USER:-minioadmin}"
+      AWS_SECRET_ACCESS_KEY: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+      AWS_REGION: "us-east-1"
+      AWS_ENDPOINT_URL_S3: "http://minio-server:9000"
+      AWS_ENDPOINT_URL_STS: "http://minio-server:9000"
+      # PostgreSQL persistence (catalog state survives restarts)
+      QUARKUS_DATASOURCE_JDBC_URL: "jdbc:postgresql://polaris-db:5432/polaris"
+      QUARKUS_DATASOURCE_USERNAME: "${POLARIS_DB_USER:-polaris}"
+      QUARKUS_DATASOURCE_PASSWORD: "${POLARIS_DB_PASSWORD:-polaris}"
+      # Allow DROP TABLE ... PURGE in demo
+      polaris.features.DROP_WITH_PURGE_ENABLED: "true"
+      polaris.realm-context.realms: "default-realm"
+    depends_on:
+      polaris-db:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8182/healthcheck"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 45s
+    logging: *default-logging
+
+  # ─── Polaris one-shot bootstrap ────────────────────────────
+  # Creates the catalog, service principal, roles, and 'demo' namespace.
+  # Run automatically on first 'docker compose up -d', or manually:
+  #   docker compose run --rm polaris-setup
+  polaris-setup:
+    image: curlimages/curl:latest
+    networks: [demo-net]
+    container_name: polaris-setup
+    restart: "no"
+    volumes:
+      - ./docker/polaris-setup/setup.sh:/setup.sh:ro
+    entrypoint: ["/bin/sh", "/setup.sh"]
+    environment:
+      POLARIS_HOST: "http://polaris:8181"
+      POLARIS_ROOT_CLIENT_ID: "${POLARIS_ROOT_CLIENT_ID:-root}"
+      POLARIS_ROOT_CLIENT_SECRET: "${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}"
+      POLARIS_CATALOG_NAME: "${POLARIS_CATALOG_NAME:-lakehouse_catalog}"
+      POLARIS_SERVICE_CLIENT_ID: "${POLARIS_SERVICE_CLIENT_ID:-pyiceberg_service}"
+      POLARIS_SERVICE_CLIENT_SECRET: "${POLARIS_SERVICE_CLIENT_SECRET:-pyiceberg_secret}"
+      MINIO_WAREHOUSE_BUCKET: "iceberg"
+      MINIO_EXTERNAL_ENDPOINT: "http://${HOST_IP:-localhost}:9000"
+      MINIO_INTERNAL_ENDPOINT: "http://minio-server:9000"
+    depends_on:
+      polaris:
+        condition: service_healthy
+
+  # ─── TPT (Teradata Parallel Transporter) ───────────────────
+  tpt:
+    image: teradata/tpt:latest
+    hostname: tpt
+    networks: [demo-net]
+    environment:
+      accept_license: "Y"
+      TD_HOST: "${TD_HOST}"
+      TD_USER: "${TD_USER}"
+      TD_PASSWORD: "${TD_PASSWORD}"
+      TD_DATABASE: "${TD_DATABASE:-demo_db}"
+      HOST_IP: "${HOST_IP}"
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+    volumes:
+      - ./tpt/tbuild:/tpt/tbuild
+      - ./tpt/scripts:/tpt/scripts
+      - ./data:/tpt/data
+    entrypoint: ["/bin/bash"]
+    stdin_open: true
+    tty: true
+    restart: "no"

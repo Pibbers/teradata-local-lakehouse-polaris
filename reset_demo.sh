@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# =============================================================
+# reset_demo.sh
+# Wipe all demo data and Teradata objects so run_demo.sh can
+# be re-run against a clean state.
+#
+# What this drops:
+#   Teradata  — all tables, foreign tables, auth objects
+#               (in lakehouse_demo AND TD_SERVER_DB), the
+#               DATALAKE, and the lakehouse_demo database
+#   MinIO     — all buckets; recreates raw + iceberg empty
+#   Polaris   — drops and re-creates the catalog namespace so
+#               all Iceberg table registrations are gone
+# =============================================================
+
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# ── Load .env ─────────────────────────────────────────────────
+if [[ -f .env ]]; then
+  set -a; source .env; set +a
+fi
+
+HOST_IP="${HOST_IP:-192.168.1.242}"
+TD_HOST="${TD_HOST:-192.168.1.199}"
+TD_USER="${TD_USER:-dbc}"
+TD_PASSWORD="${TD_PASSWORD:-dbc}"
+MINIO_ROOT_USER="${MINIO_ROOT_USER:-minioadmin}"
+MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD:-minioadmin}"
+MINIO_API_PORT="${MINIO_API_PORT:-9000}"
+POLARIS_PORT="${POLARIS_PORT:-8181}"
+POLARIS_ROOT_CLIENT_ID="${POLARIS_ROOT_CLIENT_ID:-root}"
+POLARIS_ROOT_CLIENT_SECRET="${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}"
+POLARIS_SERVICE_CLIENT_ID="${POLARIS_SERVICE_CLIENT_ID:-pyiceberg_service}"
+POLARIS_SERVICE_CLIENT_SECRET="${POLARIS_SERVICE_CLIENT_SECRET:-pyiceberg_secret}"
+POLARIS_CATALOG_NAME="${POLARIS_CATALOG_NAME:-lakehouse_catalog}"
+
+BOLD="\033[1m"; RED="\033[31m"; GREEN="\033[32m"; YELLOW="\033[33m"; RESET="\033[0m"
+ok()   { echo -e "${GREEN}  ✓  $*${RESET}"; }
+skip() { echo -e "${YELLOW}  -  $*${RESET}"; }
+info() { echo -e "${YELLOW}  →  $*${RESET}"; }
+hr()   { echo -e "\n${BOLD}═══════════════════════════════════════${RESET}"; }
+
+# ── BTEQ helper: run SQL, ignore object-not-found errors ──────
+drop_td() {
+  local desc="$1"
+  local sql="$2"
+  local bteq_output
+  bteq_output=$(
+    {
+      printf ".SET WIDTH 200;\n"
+      printf ".SET ERRORLEVEL 3807 SEVERITY 0;\n"
+      printf ".SET ERRORLEVEL 5495 SEVERITY 0;\n"
+      printf ".LOGON %s/%s,%s;\n" "$TD_HOST" "$TD_USER" "$TD_PASSWORD"
+      printf "%s\n" "$sql"
+      printf "\n.LOGOFF;\n.EXIT;\n"
+    } | docker compose exec -T tpt bteq 2>&1
+  ) || true
+
+  if echo "$bteq_output" | grep -qi "does not exist\|Object not found\|not found\|3807\|5495"; then
+    skip "$desc — not found, skipping"
+  elif echo "$bteq_output" | grep -qi "Failure\|Error"; then
+    echo -e "${RED}  ✗  $desc — unexpected error:${RESET}"
+    echo "$bteq_output" | grep -i "Failure\|Error" | head -3
+  else
+    ok "$desc"
+  fi
+}
+
+# ── 1. Teradata objects ───────────────────────────────────────
+hr
+echo -e "${BOLD}1/3  Drop Teradata objects${RESET}"
+
+tpt_status=$(docker compose ps tpt --format "{{.Status}}" 2>/dev/null || echo "missing")
+if ! echo "$tpt_status" | grep -qi "running\|up"; then
+  info "Starting tpt container..."
+  docker compose up -d tpt
+  sleep 3
+fi
+
+# Drop tables and foreign tables first (they depend on auth objects)
+drop_td "DROP TABLE sales_events_nos_out_verify"  "DROP TABLE lakehouse_demo.sales_events_nos_out_verify;"
+drop_td "DROP TABLE sales_events_nos_out"         "DROP TABLE lakehouse_demo.sales_events_nos_out;"
+drop_td "DROP TABLE sales_events_td"              "DROP TABLE lakehouse_demo.sales_events_td;"
+drop_td "DROP TABLE sales_events_nos"             "DROP TABLE lakehouse_demo.sales_events_nos;"
+
+# Drop the DATALAKE (OTF) — Teradata stores it in TD_SERVER_DB internally
+drop_td "DROP DATALAKE lakehouse_iceberg"         "DROP DATALAKE lakehouse_iceberg;"
+
+# Drop auth objects in lakehouse_demo (NOS auth)
+drop_td "DROP AUTHORIZATION minio_nos_auth"       "DROP AUTHORIZATION lakehouse_demo.minio_nos_auth;"
+drop_td "DROP AUTHORIZATION minio_write_auth"     "DROP AUTHORIZATION lakehouse_demo.minio_write_auth;"
+
+# Drop all DALAKEs in TD_SERVER_DB (must precede auth object drops)
+info "Dropping all demo DALAKEs in TD_SERVER_DB..."
+datalake_names=$(
+  {
+    printf ".SET WIDTH 200;\n"
+    printf ".SET ERRORLEVEL SEVERITY 0;\n"
+    printf ".LOGON %s/%s,%s;\n" "$TD_HOST" "$TD_USER" "$TD_PASSWORD"
+    printf "SELECT TableName FROM DBC.Tables WHERE DatabaseName = 'TD_SERVER_DB' AND TableKind = 'K';\n"
+    printf ".LOGOFF;\n.EXIT;\n"
+  } | docker compose exec -T tpt bteq 2>&1 \
+    | awk '/^[[:space:]]+[A-Za-z]/ && !/TableName/ && !/-------/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }' \
+  || true
+)
+for dl in $datalake_names; do
+  drop_td "DROP DATALAKE $dl" "DROP DATALAKE $dl;"
+done
+
+# Drop all auth objects in TD_SERVER_DB (OTF/DATALAKE auth)
+info "Dropping all auth objects in TD_SERVER_DB..."
+auth_names=$(
+  {
+    printf ".SET WIDTH 200;\n"
+    printf ".LOGON %s/%s,%s;\n" "$TD_HOST" "$TD_USER" "$TD_PASSWORD"
+    printf "SELECT AuthorizationName FROM DBC.Authorizations WHERE DatabaseName = 'TD_SERVER_DB';\n"
+    printf ".LOGOFF;\n.EXIT;\n"
+  } | docker compose exec -T tpt bteq 2>&1 \
+    | awk '/^[[:space:]]+[A-Za-z]/ && !/Authorization/ && !/-------/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }' \
+  || true
+)
+for auth in $auth_names; do
+  drop_td "DROP AUTHORIZATION $auth (TD_SERVER_DB)" "DATABASE TD_SERVER_DB; DROP AUTHORIZATION $auth;"
+done
+
+# Drop the user database last
+drop_td "DROP DATABASE lakehouse_demo"            "DROP DATABASE lakehouse_demo;"
+
+# ── 2. MinIO — wipe all buckets, recreate standard ones ───────
+hr
+echo -e "${BOLD}2/3  Reset MinIO object store${RESET}"
+
+COMPOSE_PROJECT=$(docker compose config --format json 2>/dev/null \
+  | python3 -c "import sys,json; print(json.load(sys.stdin).get('name','td-local-lakehouse-polaris'))" \
+  2>/dev/null || basename "$(pwd)")
+
+DEMO_NET="${COMPOSE_PROJECT}_demo-net"
+
+mc_cmd() {
+  docker run --rm \
+    --network "$DEMO_NET" \
+    --entrypoint sh \
+    minio/mc:latest \
+    -c "mc alias set local http://minio-server:9000 $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD --quiet && $1"
+}
+
+info "Listing existing MinIO buckets..."
+existing_buckets=$(mc_cmd "mc ls local/ --json 2>/dev/null" | python3 -c "
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if line:
+        try:
+            obj = json.loads(line)
+            print(obj.get('key','').rstrip('/'))
+        except Exception:
+            pass
+" 2>/dev/null || echo "")
+
+for bucket in $existing_buckets; do
+  [[ -z "$bucket" ]] && continue
+  info "Removing bucket: $bucket"
+  mc_cmd "mc rb --force local/$bucket 2>/dev/null || true" \
+    && ok "Removed: $bucket" || skip "Could not remove: $bucket"
+done
+
+info "Creating bucket: raw"
+mc_cmd "mc mb local/raw && mc anonymous set download local/raw" \
+  && ok "Created: raw" || skip "raw already exists"
+
+info "Creating bucket: iceberg"
+mc_cmd "mc mb local/iceberg && mc anonymous set download local/iceberg" \
+  && ok "Created: iceberg" || skip "iceberg already exists"
+
+# ── 3. Polaris — reset namespace via REST API ─────────────────
+hr
+echo -e "${BOLD}3/3  Reset Apache Polaris catalog${RESET}"
+
+polaris_status=$(docker compose ps polaris --format "{{.Status}}" 2>/dev/null || echo "missing")
+if ! echo "$polaris_status" | grep -qi "healthy\|running"; then
+  skip "Polaris not running — catalog reset skipped"
+else
+  info "Obtaining Polaris root token..."
+  TOKEN_RESP=$(curl -sf -X POST \
+    "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/oauth/tokens" \
+    -H "Polaris-Realm: default-realm" \
+    -d "grant_type=client_credentials&client_id=${POLARIS_ROOT_CLIENT_ID}&client_secret=${POLARIS_ROOT_CLIENT_SECRET}&scope=PRINCIPAL_ROLE:ALL" \
+    2>/dev/null || echo "")
+
+  ROOT_TOKEN=$(echo "$TOKEN_RESP" | sed 's/.*"access_token":"\([^"]*\)".*/\1/')
+  if [[ -z "$ROOT_TOKEN" || "$ROOT_TOKEN" == "$TOKEN_RESP" ]]; then
+    skip "Could not obtain Polaris root token — catalog reset skipped"
+  else
+    # Obtain service token to delete namespace tables (respects catalog permissions)
+    SVC_TOKEN_RESP=$(curl -s -X POST \
+      "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/oauth/tokens" \
+      -H "Polaris-Realm: default-realm" \
+      -d "grant_type=client_credentials&client_id=${POLARIS_SERVICE_CLIENT_ID}&client_secret=${POLARIS_SERVICE_CLIENT_SECRET}&scope=PRINCIPAL_ROLE:ALL" \
+      2>/dev/null || echo "")
+    SVC_TOKEN=$(echo "$SVC_TOKEN_RESP" | sed 's/.*"access_token":"\([^"]*\)".*/\1/')
+
+    AUTH_HEADER="Authorization: Bearer ${SVC_TOKEN:-$ROOT_TOKEN}"
+
+    # Drop table if it exists
+    info "Dropping Iceberg table: demo.sales_events"
+    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+      "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/tables/demo/sales_events?purgeRequested=true" \
+      -H "$AUTH_HEADER" 2>/dev/null || echo "000")
+    case "$HTTP_CODE" in
+      2*)  ok "Dropped table: demo.sales_events" ;;
+      404) skip "Table demo.sales_events not found" ;;
+      *)   skip "Table drop returned $HTTP_CODE" ;;
+    esac
+
+    # Drop namespace
+    info "Dropping namespace: demo"
+    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+      "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces/demo" \
+      -H "$AUTH_HEADER" 2>/dev/null || echo "000")
+    case "$HTTP_CODE" in
+      2*)  ok "Dropped namespace: demo" ;;
+      404) skip "Namespace demo not found" ;;
+      *)   skip "Namespace drop returned $HTTP_CODE" ;;
+    esac
+
+    # Recreate namespace
+    info "Recreating namespace: demo"
+    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+      "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces" \
+      -H "$AUTH_HEADER" \
+      -H "Content-Type: application/json" \
+      -d '{"namespace": ["demo"], "properties": {}}' 2>/dev/null || echo "000")
+    case "$HTTP_CODE" in
+      2*)  ok "Namespace demo recreated" ;;
+      409) ok "Namespace demo already exists" ;;
+      *)   skip "Namespace create returned $HTTP_CODE" ;;
+    esac
+  fi
+fi
+
+# ── Done ──────────────────────────────────────────────────────
+hr
+echo -e "${BOLD}Reset complete.${RESET}"
+echo "Run ./run_demo.sh to rebuild from scratch."
