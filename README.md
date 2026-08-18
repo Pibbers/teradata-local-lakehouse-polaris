@@ -1,14 +1,18 @@
-# Teradata Local Lakehouse with Hive Metastore
+# Teradata Local Lakehouse with Apache Polaris
 
-A Docker Compose-based development environment for building a local data lakehouse using Teradata, Apache Hive metastore, and MinIO (S3-compatible object storage).
+A Docker Compose-based development environment for building a local data lakehouse using Teradata, Apache Polaris (Iceberg REST catalog), and MinIO (S3-compatible object storage).
 
 ## Overview
 
 This project provides a containerized lakehouse foundation that integrates:
 - **Teradata Database** — External relational database (configured via `.env`)
 - **MinIO** — S3-compatible object storage for data lake files
-- **Hive Metastore** — MySQL-backed metadata repository for cataloging data lake tables
+- **Apache Polaris** — Iceberg REST catalog for cataloging data lake tables, backed by PostgreSQL
 - **TTU (Teradata Tools & Utilities)** — Tools and scripts for efficient data movement between systems including Teradata Parallel Transporter (TPT) and Teradata BTEQ
+
+It demonstrates two ways Teradata can access data stored in object storage:
+- **NOS (Native Object Storage)** — direct foreign-table reads/writes of raw Parquet files, no catalog involved.
+- **OTF (Open Table Format)** — reading an Iceberg table registered in Polaris via a `DATALAKE` object, including snapshot history and time travel.
 
 ## Prerequisites
 
@@ -66,8 +70,12 @@ TD_DATABASE=lakehouse_demo
 MINIO_ROOT_USER=minioadmin
 MINIO_ROOT_PASSWORD=minioadmin
 
-# MySQL for Hive metastore (required)
-MYSQL_ROOT_PASSWORD=<your-root-password>
+# Apache Polaris (required)
+POLARIS_ROOT_CLIENT_SECRET=<your-root-secret>
+POLARIS_SERVICE_CLIENT_SECRET=<your-service-secret>
+
+# PostgreSQL for Polaris metadata backend (required)
+POLARIS_DB_PASSWORD=<your-db-password>
 ```
 
 **Note:** See `.env.example` for all available configuration options.
@@ -80,14 +88,19 @@ pip install -r requirements.txt
 
 ### 4. Start Services
 
-Start MinIO and supporting services only:
+Start MinIO only:
 ```bash
 docker compose up -d minio minio-init
 ```
 
-Start all services (MinIO, Hive Metastore, MySQL, TPT):
+Start all services (MinIO, Polaris, PostgreSQL, TPT):
 ```bash
 docker compose up -d
+```
+
+Bootstrap the Polaris catalog (catalog, service principal, roles, `demo` namespace) — runs automatically the first time `run_demo.sh` is invoked, or manually:
+```bash
+docker compose run --rm polaris-setup
 ```
 
 Verify services are running:
@@ -110,22 +123,25 @@ docker compose down
 - **Console UI:** `http://localhost:9001` (or configured `MINIO_CONSOLE_PORT`)
 - **Default Credentials:** minioadmin / minioadmin
 - **Storage Location:** Docker volume `minio-data:/data`
+- **Buckets:** `raw` (NOS Parquet files), `iceberg` (Iceberg warehouse)
 
-### Hive Metastore
+### Apache Polaris
 
-**Purpose:** Catalogs all data lake tables and schemas.
+**Purpose:** Iceberg REST catalog — catalogs all Iceberg tables and namespaces for the OTF path.
 
-- **Backend:** MySQL database (`metastore` schema)
-- **Default Credentials:** hive / hive
-- **Hostname:** `mysql` (within Docker network)
+- **REST Catalog API:** `http://localhost:8181/api/catalog`
+- **Management API / health check:** `http://localhost:8182` (`/q/health`)
+- **Backend:** PostgreSQL (`polaris` schema, service `polaris-db`)
+- **Root principal:** bootstrapped from `POLARIS_ROOT_CLIENT_ID` / `POLARIS_ROOT_CLIENT_SECRET`
+- **Service principal:** created by `polaris-setup`; used by `create_iceberg.py` and Teradata's `DATALAKE` object. Some Polaris versions ignore the requested `clientId`/`clientSecret` and issue their own — `polaris-setup` detects this and prints the actual issued credentials, which must then be reflected in `.env` and `sql/teradata/05_otf_setup.sql`.
 
-### MySQL (Hive Backend)
+### PostgreSQL (Polaris Backend)
 
-**Purpose:** Stores Hive metastore metadata.
+**Purpose:** Stores Polaris catalog metadata so it survives container restarts.
 
-- **Service Name:** `mysql`
-- **Default Credentials:** root / configured password, hive / hive
-- **Database:** `metastore`
+- **Service Name:** `polaris-db`
+- **Default Credentials:** `polaris` / configured password
+- **Database:** `polaris`
 
 ### TTU (Teradata Tools & Utilities)
 
@@ -139,6 +155,8 @@ docker compose down
 
 ![Architecture Diagram](docs/Local-Lakehouse-Docker.png)
 
+> **Note:** This diagram predates the Hive Metastore → Apache Polaris migration and may still depict Hive/MySQL. Treat the Service Details and Project Structure sections above/below as the source of truth until it's redrawn.
+
 ## Project Structure
 
 ```
@@ -151,15 +169,14 @@ docker compose down
 ├── run_demo.sh                  # End-to-end demo runner
 ├── reset_demo.sh                # Tear down and reset for re-run
 ├── docker/
-│   └── hive-metastore/          # Custom Hive Metastore image
-│       ├── Dockerfile
-│       └── hive-site.xml
+│   └── polaris-setup/           # One-shot Polaris bootstrap script
+│       └── setup.sh
 ├── docs/
 │   ├── demo-walkthrough.md      # Step-by-step demo explanation
 │   └── setup-td-express-20.md  # TDExpress OTF configuration guide
 ├── scripts/
 │   ├── generate_data.py         # Generates Parquet data → MinIO
-│   └── create_iceberg.py        # Creates Iceberg table in Hive Metastore
+│   └── create_iceberg.py        # Creates Iceberg table in Apache Polaris
 ├── sql/teradata/                # BTEQ scripts (run in order by run_demo.sh)
 │   ├── 00_setup_database.sql
 │   ├── 01_nos_authorization.sql
@@ -189,14 +206,20 @@ docker compose logs -f
 
 # Specific service
 docker compose logs -f minio
-docker compose logs -f mysql
+docker compose logs -f polaris
+docker compose logs -f polaris-db
 ```
 
-### Access Hive Metastore Database
+### Check Polaris Health
 
 ```bash
-docker compose exec mysql mysql -u hive -p metastore
-# When prompted for password, enter: hive
+curl -sf http://localhost:8182/q/health
+```
+
+### Re-run Polaris Bootstrap
+
+```bash
+docker compose run --rm polaris-setup
 ```
 
 ### Stop Individual Service
@@ -207,7 +230,7 @@ docker compose stop minio
 
 ### Reset the Demo
 
-Drop all Teradata objects and MinIO data so the demo can be re-run cleanly:
+Drop all Teradata objects, MinIO data, and the Polaris `demo` namespace so the demo can be re-run cleanly:
 
 ```bash
 ./reset_demo.sh
@@ -215,7 +238,7 @@ Drop all Teradata objects and MinIO data so the demo can be re-run cleanly:
 
 ### Full Environment Teardown
 
-Remove all containers and volumes (deletes all MinIO and MySQL data):
+Remove all containers and volumes (deletes all MinIO and Polaris/PostgreSQL data):
 
 ```bash
 docker compose down -v
@@ -225,9 +248,9 @@ docker compose up -d
 ## Networking
 
 - **Network Name:** `demo-net` (bridge)
-- **Services communicate** internally by hostname (e.g., `mysql`, `minio-server`)
+- **Services communicate** internally by hostname (e.g., `polaris`, `minio-server`, `polaris-db`)
 - **External access** via localhost and configured ports
-- **Teradata connectivity** uses `HOST_IP` environment variable for NOS foreign tables
+- **Teradata connectivity** uses `HOST_IP` environment variable for NOS foreign tables and OTF
 
 ## Logging
 
@@ -251,10 +274,24 @@ docker compose restart minio
 - Ensure Teradata system can reach `HOST_IP` on your Docker host
 - Check firewall rules between systems
 
-### Hive metastore connection issues
-- Verify MySQL is running: `docker compose ps mysql`
-- Check MySQL logs: `docker compose logs mysql`
-- Restart MySQL: `docker compose restart mysql`
+### Polaris health check fails / `polaris-setup` errors
+- Verify PostgreSQL is running: `docker compose ps polaris-db`
+- Check Polaris logs: `docker compose logs polaris`
+- Check bootstrap logs: `docker compose logs polaris-setup`
+- Restart Polaris: `docker compose restart polaris`
+
+### OTF queries fail with authentication errors
+- Polaris does not always honor the `POLARIS_SERVICE_CLIENT_ID`/`SECRET` requested at principal creation — it may issue its own instead.
+- Re-run `docker compose run --rm polaris-setup` and check its final output for the actual issued credentials.
+- Update `POLARIS_SERVICE_CLIENT_ID`/`SECRET` in `.env` **and** the literal `USER`/`PASSWORD` in `sql/teradata/05_otf_setup.sql` to match.
+
+## Known Limitations
+
+- **OTF write-back is not supported** on TD 20.00.28.81 — `INSERT INTO` an Iceberg table via `DATALAKE` triggers a database engine bug. Use NOS write-back (`WRITE_NOS`) instead.
+- The MinIO host/port are hardcoded in several SQL scripts (`02_nos_foreign_table.sql`, `04_nos_writeback.sql`, `05_otf_setup.sql`) because `WITH OVERRIDE LOCATION ENDPOINT` isn't supported on this TD version — update them if `HOST_IP` changes.
+- The time-travel query in `06_otf_read_validation.sql` uses a hardcoded snapshot timestamp that must be updated after any `create_iceberg.py` re-run.
+
+See [docs/demo-walkthrough.md](docs/demo-walkthrough.md#known-limitations) for full details.
 
 ## Environment Variables Reference
 
@@ -269,14 +306,13 @@ docker compose restart minio
 | `MINIO_ROOT_PASSWORD` | — | minioadmin | MinIO admin password |
 | `MINIO_API_PORT` | — | 9000 | MinIO API port |
 | `MINIO_CONSOLE_PORT` | — | 9001 | MinIO console port |
-| `HIVE_DB_HOSTNAME` | — | mysql | Hive metastore database hostname |
-| `HIVE_DB_NAME` | — | metastore | Hive metastore database name |
-| `HIVE_DB_USER` | — | hive | Hive metastore database user |
-| `HIVE_DB_PASSWORD` | — | hive | Hive metastore database password |
-| `MYSQL_ROOT_PASSWORD` | ✓ | — | MySQL root password |
-| `MYSQL_DATABASE` | — | metastore | MySQL database name |
-| `MYSQL_USER` | — | hive | MySQL hive user |
-| `MYSQL_PASSWORD` | — | hive | MySQL hive password |
+| `POLARIS_ROOT_CLIENT_ID` | — | root | Polaris root admin principal client ID |
+| `POLARIS_ROOT_CLIENT_SECRET` | ✓ | — | Polaris root admin principal client secret |
+| `POLARIS_CATALOG_NAME` | — | lakehouse_catalog | Polaris catalog name |
+| `POLARIS_SERVICE_CLIENT_ID` | — | pyiceberg_service | Service principal client ID (used by scripts + Teradata) |
+| `POLARIS_SERVICE_CLIENT_SECRET` | ✓ | — | Service principal client secret |
+| `POLARIS_DB_USER` | — | polaris | Polaris Postgres backend username |
+| `POLARIS_DB_PASSWORD` | ✓ | — | Polaris Postgres backend password |
 
 ## License
 
@@ -284,4 +320,4 @@ docker compose restart minio
 
 ## Support
 
-For issues or questions, refer to the Docker Compose logs or consult the Teradata and Hive documentation.
+For issues or questions, refer to the Docker Compose logs or consult the Teradata and Apache Polaris documentation.
