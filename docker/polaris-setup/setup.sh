@@ -19,6 +19,11 @@ POLARIS_HOST="${POLARIS_HOST:-http://polaris:8181}"
 ROOT_CLIENT_ID="${POLARIS_ROOT_CLIENT_ID:-root}"
 ROOT_CLIENT_SECRET="${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}"
 CATALOG="${POLARIS_CATALOG_NAME:-lakehouse_catalog}"
+# PRINCIPAL_NAME is the stable identity used to look up/create the principal
+# so re-runs stay idempotent. SVC_CLIENT_ID/SECRET are the OAuth credentials
+# used to authenticate as it — Polaris may issue different ones than requested
+# (see step 3), so these must NOT be conflated with the principal's name.
+PRINCIPAL_NAME="pyiceberg_service"
 SVC_CLIENT_ID="${POLARIS_SERVICE_CLIENT_ID:-pyiceberg_service}"
 SVC_CLIENT_SECRET="${POLARIS_SERVICE_CLIENT_SECRET:-pyiceberg_secret}"
 MINIO_BUCKET="${MINIO_WAREHOUSE_BUCKET:-iceberg}"
@@ -96,15 +101,30 @@ mgmt_post "/catalogs" "{
 ok "Catalog: ${CATALOG}"
 
 # ── 3. Create service principal ──────────────────────────────
-info "Creating service principal: ${SVC_CLIENT_ID}"
-# Pass clientSecret so Polaris uses the pre-defined value (supported in Polaris ≥1.0).
-# If Polaris ignores the clientSecret and generates its own, the service principal
-# credentials check at step 7 will print a warning and you must update .env manually.
-mgmt_post "/principals" "{
-  \"principal\": {\"name\": \"${SVC_CLIENT_ID}\", \"type\": \"SERVICE\"},
-  \"credentials\": {\"clientId\": \"${SVC_CLIENT_ID}\", \"clientSecret\": \"${SVC_CLIENT_SECRET}\"}
-}"
-ok "Principal: ${SVC_CLIENT_ID}"
+info "Creating service principal: ${PRINCIPAL_NAME}"
+# Pass clientSecret so Polaris uses the pre-defined value where that's honored.
+# Some Polaris versions ignore the supplied clientId/clientSecret and generate
+# their own instead — parse whatever the response actually contains and use
+# that for step 8, rather than assuming the configured value stuck.
+PRINCIPAL_RESP=$(curl -s -X POST \
+  "${POLARIS_HOST}/api/management/v1/principals" \
+  -H "Authorization: Bearer ${ROOT_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"principal\": {\"name\": \"${PRINCIPAL_NAME}\", \"type\": \"SERVICE\"},
+    \"credentials\": {\"clientId\": \"${SVC_CLIENT_ID}\", \"clientSecret\": \"${SVC_CLIENT_SECRET}\"}
+  }")
+
+ACTUAL_CLIENT_ID=$(echo "$PRINCIPAL_RESP" | sed 's/.*"clientId":"\([^"]*\)".*/\1/')
+ACTUAL_CLIENT_SECRET=$(echo "$PRINCIPAL_RESP" | sed 's/.*"clientSecret":"\([^"]*\)".*/\1/')
+if [ -z "$ACTUAL_CLIENT_ID" ] || [ "$ACTUAL_CLIENT_ID" = "$PRINCIPAL_RESP" ]; then
+  # Principal already existed (409) or response shape differed — fall back
+  # to the configured credentials, which is correct if this is a re-run.
+  ACTUAL_CLIENT_ID="${SVC_CLIENT_ID}"
+  ACTUAL_CLIENT_SECRET="${SVC_CLIENT_SECRET}"
+  warn "already exists: /principals (assuming configured credentials are still valid)"
+fi
+ok "Principal: ${PRINCIPAL_NAME}"
 
 # ── 4. Create principal role ─────────────────────────────────
 info "Creating principal role: service_role"
@@ -127,8 +147,8 @@ info "Assigning catalog_admin → service_role"
 mgmt_put "/principal-roles/service_role/catalog-roles/${CATALOG}" \
   '{"catalogRole": {"name": "catalog_admin"}}'
 
-info "Assigning service_role → ${SVC_CLIENT_ID}"
-mgmt_put "/principals/${SVC_CLIENT_ID}/principal-roles" \
+info "Assigning service_role → ${PRINCIPAL_NAME}"
+mgmt_put "/principals/${PRINCIPAL_NAME}/principal-roles" \
   '{"principalRole": {"name": "service_role"}}'
 ok "Roles assigned"
 
@@ -137,14 +157,13 @@ info "Verifying service principal token and creating namespace: demo"
 SVC_TOKEN_RESP=$(curl -s -X POST \
   "${POLARIS_HOST}/api/catalog/v1/oauth/tokens" \
   -H "Polaris-Realm: default-realm" \
-  -d "grant_type=client_credentials&client_id=${SVC_CLIENT_ID}&client_secret=${SVC_CLIENT_SECRET}&scope=PRINCIPAL_ROLE:ALL")
+  -d "grant_type=client_credentials&client_id=${ACTUAL_CLIENT_ID}&client_secret=${ACTUAL_CLIENT_SECRET}&scope=PRINCIPAL_ROLE:ALL")
 
 SVC_TOKEN=$(echo "$SVC_TOKEN_RESP" | sed 's/.*"access_token":"\([^"]*\)".*/\1/')
 
 if [ -z "$SVC_TOKEN" ] || [ "$SVC_TOKEN" = "$SVC_TOKEN_RESP" ]; then
-  warn "Could not authenticate as ${SVC_CLIENT_ID}."
-  warn "Polaris may have generated a different secret than '${SVC_CLIENT_SECRET}'."
-  warn "Check docker logs polaris-setup and update POLARIS_SERVICE_CLIENT_SECRET in .env."
+  warn "Could not authenticate as ${PRINCIPAL_NAME} (clientId ${ACTUAL_CLIENT_ID})."
+  warn "Check docker logs polaris-setup for details."
   warn "Skipping namespace creation — re-run after updating credentials."
 else
   NS_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
@@ -163,5 +182,13 @@ printf "\n"
 ok "Polaris bootstrap complete"
 printf "    Catalog   : %s\n" "${CATALOG}"
 printf "    REST API  : %s/api/catalog\n" "${POLARIS_HOST}"
-printf "    Principal : %s\n" "${SVC_CLIENT_ID}"
+printf "    Principal : %s (clientId: %s)\n" "${PRINCIPAL_NAME}" "${ACTUAL_CLIENT_ID}"
 printf "    Namespace : demo\n"
+
+if [ "$ACTUAL_CLIENT_ID" != "$SVC_CLIENT_ID" ]; then
+  printf "\n"
+  warn "Polaris issued its own clientId/clientSecret instead of the configured ones."
+  warn "Update these in .env and in sql/teradata/05_otf_setup.sql (polaris_catalog_auth):"
+  printf "    POLARIS_SERVICE_CLIENT_ID=%s\n"     "${ACTUAL_CLIENT_ID}"
+  printf "    POLARIS_SERVICE_CLIENT_SECRET=%s\n" "${ACTUAL_CLIENT_SECRET}"
+fi

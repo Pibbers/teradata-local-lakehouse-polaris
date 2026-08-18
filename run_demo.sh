@@ -34,6 +34,7 @@ MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD:-minioadmin}"
 MINIO_API_PORT="${MINIO_API_PORT:-9000}"
 MINIO_CONSOLE_PORT="${MINIO_CONSOLE_PORT:-9001}"
 POLARIS_PORT="${POLARIS_PORT:-8181}"
+POLARIS_MGMT_PORT="${POLARIS_MGMT_PORT:-8182}"
 
 BOLD="\033[1m"; RED="\033[31m"; GREEN="\033[32m"; YELLOW="\033[33m"; RESET="\033[0m"
 ok()   { echo -e "${GREEN}  ✓  $*${RESET}"; }
@@ -115,9 +116,9 @@ curl -sf "http://$HOST_IP:$MINIO_API_PORT/minio/health/live" \
   && ok "MinIO health check" \
   || fail "MinIO health endpoint did not respond"
 
-curl -sf "http://$HOST_IP:$POLARIS_PORT/healthcheck" | grep -q '"status":"UP"' \
+curl -sf "http://$HOST_IP:$POLARIS_MGMT_PORT/q/health" | grep -q '"status": *"UP"' \
   && ok "Polaris REST catalog  $HOST_IP:$POLARIS_PORT" \
-  || fail "Cannot reach Polaris at $HOST_IP:$POLARIS_PORT — check: docker compose logs polaris"
+  || fail "Cannot reach Polaris at $HOST_IP:$POLARIS_MGMT_PORT — check: docker compose logs polaris"
 
 nc -zw3 "$TD_HOST" 1025 2>/dev/null \
   && ok "Teradata  $TD_HOST:1025" \

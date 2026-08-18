@@ -120,7 +120,7 @@ services:
       minio-init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8182/healthcheck"]
+      test: ["CMD", "curl", "-sf", "http://localhost:8182/q/health"]
       interval: 15s
       timeout: 10s
       retries: 12

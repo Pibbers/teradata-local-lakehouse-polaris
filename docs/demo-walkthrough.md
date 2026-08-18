@@ -7,7 +7,7 @@ This document explains each step of the end-to-end lakehouse demo, what it does,
 The demo shows two ways Teradata can access data stored in object storage:
 
 - **NOS (Native Object Store)** — Teradata reads raw Parquet files directly using a foreign table, and writes back using the `WRITE_NOS` table value function.
-- **OTF (Open Table Format)** — Teradata reads an Iceberg table registered in Hive Metastore via a `DATALAKE` object, including metadata inspection and time travel.
+- **OTF (Open Table Format)** — Teradata reads an Iceberg table registered in Apache Polaris (REST catalog) via a `DATALAKE` object, including metadata inspection and time travel.
 
 Running `./run_demo.sh` executes all six stages in order. Each stage is described below.
 
@@ -30,10 +30,11 @@ docker compose up -d
 
 ## Stage 1 — Docker Service Health
 
-`run_demo.sh` checks that `minio` and `hive-metastore` containers are healthy before proceeding. If either is not running, start it with:
+`run_demo.sh` checks that `minio` and `polaris` containers are healthy before proceeding, and that `polaris-setup` has completed. If they aren't running, start them with:
 
 ```bash
-docker compose up -d minio hive-metastore
+docker compose up -d minio polaris
+docker compose run --rm polaris-setup
 ```
 
 ---
@@ -45,7 +46,7 @@ The script verifies network reachability for all three systems the demo depends 
 | Endpoint | Port | Purpose |
 |---|---|---|
 | `HOST_IP` | 9000 | MinIO API (NOS and OTF storage) |
-| `HOST_IP` | 9083 | Hive Metastore Thrift (OTF catalog) |
+| `HOST_IP` | 8181 | Polaris REST catalog (OTF catalog) |
 | `TD_HOST` | 1025 | Teradata database |
 
 If any check fails, verify the relevant `.env` variable (`HOST_IP`, `TD_HOST`) and that firewall rules allow connections from the Teradata system to your Docker host.
@@ -81,7 +82,7 @@ The `PATHPATTERN` on the NOS foreign table maps these folder levels to virtual c
 
 **Script:** `scripts/create_iceberg.py`
 
-Creates an Iceberg table `demo.sales_events` in the Hive Metastore and writes data files to the Iceberg warehouse in MinIO at `s3://iceberg/warehouse/demo/sales_events/`. The table contains 7 snapshots (one per append batch) covering events for `2024-07-01` (~10,000 rows total).
+Creates an Iceberg table `demo.sales_events` in Apache Polaris and writes data files to the Iceberg warehouse in MinIO at `s3://iceberg/warehouse/demo/sales_events/`. The table contains 7 snapshots (one per append batch), covering the same 3 days / ~35,000 rows as the NOS Parquet files (Demo 04).
 
 This table is accessed by Teradata through the `DATALAKE` object created in Demo 05.
 
@@ -186,26 +187,28 @@ MinIO path:      raw/sales_events_north_export/
 
 **File:** `sql/teradata/05_otf_setup.sql`
 
-Creates a `DATALAKE` object that connects Teradata to the Hive Metastore catalog and the Iceberg data in MinIO. This is the OTF equivalent of the NOS foreign table — a single object that provides access to any Iceberg table registered in the catalog.
+Creates a `DATALAKE` object that connects Teradata to the Apache Polaris REST catalog and the Iceberg data in MinIO. This is the OTF equivalent of the NOS foreign table — a single object that provides access to any Iceberg table registered in the catalog.
 
 Two authorization objects are required, and they **must** be created in `TD_SERVER_DB` (not in `lakehouse_demo`):
 
 | Auth object | Purpose |
 |---|---|
-| `hms_catalog_auth` | Hive Metastore Thrift connection (credentials are `anonymous`/`anonymous` — HMS does not authenticate client connections on port 9083) |
+| `polaris_catalog_auth` | Polaris OAuth2 service principal (`POLARIS_SERVICE_CLIENT_ID`/`SECRET` from `.env`) |
 | `minio_storage_auth` | MinIO storage access for reading Iceberg data files |
+
+> **Note:** Polaris does not reliably honor a pre-defined `clientId`/`clientSecret` when `polaris-setup` creates the service principal — it may generate its own instead. If so, `polaris-setup`'s final output prints the actual issued credentials; update `POLARIS_SERVICE_CLIENT_ID`/`SECRET` in `.env` and the literal `USER`/`PASSWORD` in this script to match.
 
 After setup, the Iceberg table is referenced using a three-part name:
 
 ```sql
 lakehouse_iceberg.demo.sales_events
---  ↑ DATALAKE    ↑ HMS namespace  ↑ table name
+--  ↑ DATALAKE    ↑ Polaris namespace  ↑ table name
 ```
 
-`HELP DATALAKE lakehouse_iceberg` lists the HMS namespaces visible through the catalog. `demo` should appear after `create_iceberg.py` has run.
+`HELP DATALAKE lakehouse_iceberg` lists the Polaris namespaces visible through the catalog. `demo` should appear after `create_iceberg.py` has run.
 
 ```
-Objects created: TD_SERVER_DB.hms_catalog_auth
+Objects created: TD_SERVER_DB.polaris_catalog_auth
                  TD_SERVER_DB.minio_storage_auth
                  lakehouse_demo.lakehouse_iceberg (DATALAKE)
 ```
@@ -220,7 +223,7 @@ Validates OTF access and demonstrates Iceberg-specific features not available wi
 
 Runs seven queries in sequence:
 
-1. **Row count** — counts all rows in the Iceberg table via OTF. Expects ~10,000 rows (July-01 data only).
+1. **Row count** — counts all rows in the Iceberg table via OTF. Expects ~35,000 rows (all 3 days, same as NOS).
 2. **Filtered aggregate** — queries by `event_date` range. Unlike NOS partition pruning (which uses folder names), Iceberg uses manifest files and column statistics for efficient predicate pushdown.
 3. **Load July-01 data into native table** — inserts the Iceberg rows into `sales_events_td` (which already holds ~35,000 NOS rows). After this step, `sales_events_td` contains ~45,000 rows. An explicit column list is required because `sales_events_td` was originally created from the NOS foreign table and includes virtual path columns (`Location`, `dir1`–`dir4`, `var5`) that do not exist in the Iceberg table.
 4. **Snapshot history** — queries `TD_SNAPSHOTS()` to list all available Iceberg snapshots. Expects 7 snapshots (one per batch written by `create_iceberg.py`).
@@ -240,10 +243,10 @@ Runs seven queries in sequence:
 | `lakehouse_demo.sales_events_nos` | NOS foreign table | Teradata → MinIO `raw/` |
 | `lakehouse_demo.sales_events_nos_out_verify` | NOS foreign table | Teradata → MinIO `raw/sales_events_north_export/` |
 | `lakehouse_demo.sales_events_td` | Native table | Teradata |
-| `TD_SERVER_DB.hms_catalog_auth` | Authorization | Teradata |
+| `TD_SERVER_DB.polaris_catalog_auth` | Authorization | Teradata |
 | `TD_SERVER_DB.minio_storage_auth` | Authorization | Teradata |
-| `lakehouse_iceberg` | DATALAKE | Teradata → HMS + MinIO `iceberg/` |
-| `demo.sales_events` | Iceberg table | HMS catalog, data in MinIO |
+| `lakehouse_iceberg` | DATALAKE | Teradata → Polaris + MinIO `iceberg/` |
+| `demo.sales_events` | Iceberg table | Polaris catalog, data in MinIO |
 | `raw/sales_events/` | Parquet files | MinIO (7 files, ~35,000 rows) |
 | `raw/sales_events_north_export/` | Parquet files | MinIO (NOS write-back, NORTH region) |
 | `iceberg/warehouse/demo/sales_events/` | Iceberg data + metadata | MinIO |

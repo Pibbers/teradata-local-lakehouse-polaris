@@ -4,3 +4,6 @@
 # Editor
 .vscode/
 *.swp
+
+# Python Virtual Environment
+.venv

@@ -38,10 +38,13 @@ DATABASE TD_SERVER_DB;
 -- Polaris OAuth2 service principal credentials.
 -- USER = POLARIS_SERVICE_CLIENT_ID, PASSWORD = POLARIS_SERVICE_CLIENT_SECRET
 -- (from .env — set by polaris-setup bootstrap)
+-- NOTE: this Polaris version ignores the clientId/clientSecret supplied at
+-- principal-creation time and generates its own — the values below MUST
+-- match whatever polaris-setup actually returned (see .env).
 REPLACE AUTHORIZATION polaris_catalog_auth
   AS DEFINER TRUSTED
-  USER     'pyiceberg_service'
-  PASSWORD 'pyiceberg_secret';
+  USER     '578c8124a9a327b5'
+  PASSWORD '3dd6e144ea88aa70a0dfdec5b5f0e907';
 
 -- MinIO / S3 storage credentials
 REPLACE AUTHORIZATION minio_storage_auth
