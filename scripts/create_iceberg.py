@@ -14,8 +14,12 @@ Usage:
     pip install -r requirements.txt
     python scripts/create_iceberg.py
 
+This script runs on the Docker host (same machine as `docker compose`), so
+it talks to MinIO/Polaris via localhost rather than HOST_IP — HOST_IP is
+the address remote systems (Teradata) use to reach this host, which isn't
+necessarily reachable from the host itself (e.g. WSL2 NAT hairpinning).
+
 Environment variables:
-    HOST_IP                    host running MinIO + Polaris  (default: 192.168.1.242)
     MINIO_ROOT_USER            MinIO access key              (default: minioadmin)
     MINIO_ROOT_PASSWORD        MinIO secret key              (default: minioadmin)
     MINIO_API_PORT             MinIO API port                (default: 9000)
@@ -42,7 +46,6 @@ from pyiceberg.table.sorting import SortOrder
 
 random.seed(42)
 
-HOST_IP       = os.getenv("HOST_IP",                      "192.168.1.242")
 MINIO_USER    = os.getenv("MINIO_ROOT_USER",              "minioadmin")
 MINIO_PASS    = os.getenv("MINIO_ROOT_PASSWORD",          "minioadmin")
 MINIO_PORT    = os.getenv("MINIO_API_PORT",               "9000")
@@ -125,14 +128,14 @@ def main():
         "polaris",
         **{
             "type":                         "rest",
-            "uri":                          f"http://{HOST_IP}:{POLARIS_PORT}/api/catalog",
+            "uri":                          f"http://localhost:{POLARIS_PORT}/api/catalog",
             "warehouse":                    CATALOG_NAME,
             "credential":                   f"{CLIENT_ID}:{CLIENT_SECRET}",
             "scope":                        "PRINCIPAL_ROLE:ALL",
-            "oauth2-server-uri":            f"http://{HOST_IP}:{POLARIS_PORT}/api/catalog/v1/oauth/tokens",
+            "oauth2-server-uri":            f"http://localhost:{POLARIS_PORT}/api/catalog/v1/oauth/tokens",
             "header.Polaris-Realm":         "default-realm",
             # Direct MinIO access (no credential vending)
-            "s3.endpoint":                  f"http://{HOST_IP}:{MINIO_PORT}",
+            "s3.endpoint":                  f"http://localhost:{MINIO_PORT}",
             "s3.access-key-id":             MINIO_USER,
             "s3.secret-access-key":         MINIO_PASS,
             "s3.path-style-access":         "true",

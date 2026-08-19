@@ -108,17 +108,22 @@ fi
 hr
 echo -e "${BOLD}2/6  Connectivity checks${RESET}"
 
-nc -zw3 "$HOST_IP" "$MINIO_API_PORT" 2>/dev/null \
-  && ok "MinIO API  $HOST_IP:$MINIO_API_PORT" \
-  || fail "Cannot reach MinIO at $HOST_IP:$MINIO_API_PORT"
+## These checks run on the Docker host itself, so they use localhost rather
+## than HOST_IP — HOST_IP is the address remote systems (Teradata) use to
+## reach this host, and on setups like WSL2 the host cannot hairpin back to
+## its own externally-facing IP even though the service is up and remote
+## clients can reach it fine.
+nc -zw3 localhost "$MINIO_API_PORT" 2>/dev/null \
+  && ok "MinIO API  localhost:$MINIO_API_PORT" \
+  || fail "Cannot reach MinIO at localhost:$MINIO_API_PORT"
 
-curl -sf "http://$HOST_IP:$MINIO_API_PORT/minio/health/live" \
+curl -sf --max-time 5 "http://localhost:$MINIO_API_PORT/minio/health/live" \
   && ok "MinIO health check" \
   || fail "MinIO health endpoint did not respond"
 
-curl -sf "http://$HOST_IP:$POLARIS_MGMT_PORT/q/health" | grep -q '"status": *"UP"' \
-  && ok "Polaris REST catalog  $HOST_IP:$POLARIS_PORT" \
-  || fail "Cannot reach Polaris at $HOST_IP:$POLARIS_MGMT_PORT — check: docker compose logs polaris"
+curl -sf --max-time 5 "http://localhost:$POLARIS_MGMT_PORT/q/health" | grep -q '"status": *"UP"' \
+  && ok "Polaris REST catalog  localhost:$POLARIS_PORT" \
+  || fail "Cannot reach Polaris at localhost:$POLARIS_MGMT_PORT — check: docker compose logs polaris"
 
 nc -zw3 "$TD_HOST" 1025 2>/dev/null \
   && ok "Teradata  $TD_HOST:1025" \

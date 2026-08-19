@@ -182,8 +182,11 @@ if ! echo "$polaris_status" | grep -qi "healthy\|running"; then
   skip "Polaris not running — catalog reset skipped"
 else
   info "Obtaining Polaris root token..."
-  TOKEN_RESP=$(curl -sf -X POST \
-    "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/oauth/tokens" \
+  # Runs on the Docker host itself — use localhost rather than HOST_IP, which
+  # is the address remote systems (Teradata) use and may not hairpin back to
+  # this host (e.g. WSL2), even though the service is reachable externally.
+  TOKEN_RESP=$(curl -sf --max-time 5 -X POST \
+    "http://localhost:$POLARIS_PORT/api/catalog/v1/oauth/tokens" \
     -H "Polaris-Realm: default-realm" \
     -d "grant_type=client_credentials&client_id=${POLARIS_ROOT_CLIENT_ID}&client_secret=${POLARIS_ROOT_CLIENT_SECRET}&scope=PRINCIPAL_ROLE:ALL" \
     2>/dev/null || echo "")
@@ -194,7 +197,7 @@ else
   else
     # Obtain service token to delete namespace tables (respects catalog permissions)
     SVC_TOKEN_RESP=$(curl -s -X POST \
-      "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/oauth/tokens" \
+      "http://localhost:$POLARIS_PORT/api/catalog/v1/oauth/tokens" \
       -H "Polaris-Realm: default-realm" \
       -d "grant_type=client_credentials&client_id=${POLARIS_SERVICE_CLIENT_ID}&client_secret=${POLARIS_SERVICE_CLIENT_SECRET}&scope=PRINCIPAL_ROLE:ALL" \
       2>/dev/null || echo "")
@@ -205,7 +208,7 @@ else
     # Drop table if it exists
     info "Dropping Iceberg table: demo.sales_events"
     HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
-      "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/tables/demo/sales_events?purgeRequested=true" \
+      "http://localhost:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces/demo/tables/sales_events?purgeRequested=true" \
       -H "$AUTH_HEADER" 2>/dev/null || echo "000")
     case "$HTTP_CODE" in
       2*)  ok "Dropped table: demo.sales_events" ;;
@@ -216,7 +219,7 @@ else
     # Drop namespace
     info "Dropping namespace: demo"
     HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
-      "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces/demo" \
+      "http://localhost:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces/demo" \
       -H "$AUTH_HEADER" 2>/dev/null || echo "000")
     case "$HTTP_CODE" in
       2*)  ok "Dropped namespace: demo" ;;
@@ -227,7 +230,7 @@ else
     # Recreate namespace
     info "Recreating namespace: demo"
     HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-      "http://$HOST_IP:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces" \
+      "http://localhost:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces" \
       -H "$AUTH_HEADER" \
       -H "Content-Type: application/json" \
       -d '{"namespace": ["demo"], "properties": {}}' 2>/dev/null || echo "000")

@@ -4,7 +4,7 @@
 --
 -- TD 20.00.28.81: WITH OVERRIDE LOCATION ENDPOINT is not supported.
 -- The MinIO host:port is embedded directly in the LOCATION path
--- in 02_nos_foreign_table.sql as /s3/192.168.1.242:9000/bucket/...
+-- in 02_nos_foreign_table.sql as /s3/192.168.1.231:9000/bucket/...
 -- =============================================================
 
 REPLACE AUTHORIZATION lakehouse_demo.minio_nos_auth

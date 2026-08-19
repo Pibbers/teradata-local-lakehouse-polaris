@@ -7,8 +7,12 @@ Usage:
     pip install -r requirements.txt
     python scripts/generate_data.py
 
+This script runs on the Docker host (same machine as `docker compose`), so
+it talks to MinIO via localhost rather than HOST_IP — HOST_IP is the
+address remote systems (Teradata) use to reach this host, which isn't
+necessarily reachable from the host itself (e.g. WSL2 NAT hairpinning).
+
 Environment variables (falls back to .env defaults):
-    HOST_IP              host running MinIO  (default: 192.168.1.242)
     MINIO_ROOT_USER      MinIO access key    (default: minioadmin)
     MINIO_ROOT_PASSWORD  MinIO secret key    (default: minioadmin)
     MINIO_API_PORT       MinIO API port      (default: 9000)
@@ -30,7 +34,6 @@ from minio.error import S3Error
 fake = Faker()
 random.seed(42)
 
-HOST_IP   = os.getenv("HOST_IP",              "192.168.1.242")
 MINIO_USER = os.getenv("MINIO_ROOT_USER",     "minioadmin")
 MINIO_PASS = os.getenv("MINIO_ROOT_PASSWORD", "minioadmin")
 MINIO_PORT = os.getenv("MINIO_API_PORT",      "9000")
@@ -98,7 +101,7 @@ def table_to_parquet_bytes(table: pa.Table) -> bytes:
 
 def main():
     client = Minio(
-        f"{HOST_IP}:{MINIO_PORT}",
+        f"localhost:{MINIO_PORT}",
         access_key=MINIO_USER,
         secret_key=MINIO_PASS,
         secure=False,
