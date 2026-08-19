@@ -293,6 +293,10 @@ docker compose restart minio
 
 See [docs/demo-walkthrough.md](docs/demo-walkthrough.md#known-limitations) for full details.
 
+For open investigations from the most recent test pass — including a WSL2
+networking issue currently blocking NOS/OTF end-to-end validation on some
+dev machines — see [docs/known-issues.md](docs/known-issues.md).
+
 ## Environment Variables Reference
 
 | Variable | Required | Default | Description |
