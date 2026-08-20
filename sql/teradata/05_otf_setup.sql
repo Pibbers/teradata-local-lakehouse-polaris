@@ -43,8 +43,8 @@ DATABASE TD_SERVER_DB;
 -- match whatever polaris-setup actually returned (see .env).
 REPLACE AUTHORIZATION polaris_catalog_auth
   AS DEFINER TRUSTED
-  USER     '2e6f9b25dd8fb2f1'
-  PASSWORD 'f48bc0b8bd8858be2dbd5d6fff65f608';
+  USER     '8f944c70d19e4a46'
+  PASSWORD '6b415573b2343a66f1a2b569c3982ec3';
 
 -- MinIO / S3 storage credentials
 REPLACE AUTHORIZATION minio_storage_auth
@@ -78,11 +78,11 @@ CREATE DATALAKE lakehouse_iceberg
 USING
   CATALOG_TYPE      ('rest')
   REST_CATALOG_TYPE ('polaris')
-  CATALOG_LOCATION  ('http://192.168.1.231:8181/api/catalog/')
+  CATALOG_LOCATION  ('http://192.168.1.242:8181/api/catalog/')
   CATALOG_NAME      ('lakehouse_catalog')
   CATALOG_HEADERS   ('{"Polaris-Realm":"default-realm"}')
   IDP_TYPE          ('custom')
-  IDP_LOCATION      ('http://192.168.1.231:8181/api/catalog/v1/oauth/tokens')
+  IDP_LOCATION      ('http://192.168.1.242:8181/api/catalog/v1/oauth/tokens')
   IDP_TOKEN_SCOPE   ('PRINCIPAL_ROLE:ALL')
   STORAGE_LOCATION  ('s3://iceberg/warehouse/')
   STORAGE_REGION    ('us-east-1')

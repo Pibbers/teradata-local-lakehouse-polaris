@@ -1,8 +1,8 @@
 # Known Issues / Open Investigations
 
-Notes from a full reset-and-retest pass (2026-08-18) on a WSL2 dev machine.
-Captures what's blocked, what's still unclear, and what to check first when
-picking this back up.
+Notes from a full reset-and-retest pass (2026-08-18, continued 2026-08-19)
+on a WSL2 dev machine. Captures what's blocked, what's still unclear, and
+what to check first when picking this back up.
 
 ---
 
@@ -14,41 +14,92 @@ test that Teradata's network path to `<HOST_IP>:9000` never completes —
 it isn't a DNS or credentials problem, the TCP connection itself never
 establishes.
 
-**Root cause (near-certain, not yet fixed):** the Docker host in this setup
-is WSL2 under Windows. `HOST_IP` (`192.168.1.231` at time of writing) is
-confirmed to be a real, currently-assigned IP on the Windows host (checked
-via `ipconfig.exe`/`Get-NetIPAddress`) — so it's not a stale value. But
-WSL2's default NAT networking only auto-forwards `localhost` traffic from
-Windows into the WSL2 VM; it does **not** forward LAN-wide traffic arriving
-on the Windows host's real network interface unless that's explicitly
-configured. So:
+**Update (2026-08-19):** the Windows host's LAN IP changed (DHCP renewal)
+from `192.168.1.231` to `192.168.1.242`; `run_demo.sh`/`reset_demo.sh` were
+updated accordingly. Re-verified the root cause against the new IP and it's
+unchanged — still blocking:
+- `192.168.1.242` confirmed live on the Windows host's Wi-Fi adapter via
+  `ipconfig.exe`.
+- No `%UserProfile%\.wslconfig` existed, so WSL2 was still in default NAT
+  mode (WSL VM at `172.17.164.192`, gateway `vEthernet (WSL)` at
+  `172.17.160.1`) — not mirrored networking.
+- `netsh interface portproxy show all` returned empty — the fallback
+  portproxy/firewall fix was never applied either.
+- So a `.wslconfig` with `networkingMode=mirrored` under `[wsl2]` was
+  written to `C:\Users\pi255002\.wslconfig` this session (see fix below).
+  **It does not take effect until `wsl --shutdown` is run from Windows**
+  (not from inside a WSL shell — that would kill the running session) and
+  WSL is restarted. Not yet done as of this writing — needs to happen
+  before re-testing.
+
+**Root cause (near-certain):** the Docker host in this setup
+is WSL2 under Windows. WSL2's default NAT networking only auto-forwards
+`localhost` traffic from Windows into the WSL2 VM; it does **not** forward
+LAN-wide traffic arriving on the Windows host's real network interface
+unless that's explicitly configured. So:
 - From *inside* WSL2, `curl localhost:9000` works (proven).
 - From *outside* the machine (Teradata, on the LAN), `<HOST_IP>:9000` never
   gets forwarded into WSL2 where the containers actually listen.
 
 **What was ruled out:**
-- Not a stale/wrong IP — `192.168.1.231` is live on the Windows host right now.
+- Not a stale/wrong IP — `192.168.1.242` is live on the Windows host right now
+  (re-confirmed 2026-08-19 after the DHCP change).
 - Not a Docker/container binding issue — MinIO and Polaris both publish on
   `0.0.0.0`, confirmed via `docker compose ps`.
 - Not a credentials or DDL syntax problem — the same statement pattern
   works fine once the network path is reachable (see the WSL-hairpin note
   in item 2, which is a related-but-distinct issue on the *outbound* side).
 
-**Likely fix (needs someone with admin on the Windows host to try):**
-- Enable **WSL2 mirrored networking mode** (Windows 11 22H2+): add
-  `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig`,
-  then `wsl --shutdown` and restart. This makes WSL2 share the Windows
-  host's network directly, which should fix both directions (LAN → WSL2
-  and WSL2 → its own LAN IP) in one shot.
-- Or, without upgrading WSL2 mode: add `netsh interface portproxy` rules
-  forwarding `192.168.1.231:{9000,9001,8181,8182}` to the WSL2 VM's
-  internal IP, plus matching Windows Defender Firewall inbound allow
-  rules for those ports.
+**Fix in progress:**
+- `C:\Users\pi255002\.wslconfig` now has:
+  ```
+  [wsl2]
+  networkingMode=mirrored
+  ```
+  **Next step (manual, needs Windows, not WSL):** run `wsl --shutdown` from
+  an elevated PowerShell/cmd on Windows, then restart WSL. This makes WSL2
+  share the Windows host's network directly, which should fix both
+  directions (LAN → WSL2 and WSL2 → its own LAN IP) in one shot. Requires
+  Windows 11 22H2+.
+- Fallback if mirrored mode isn't available or doesn't fully resolve it:
+  add `netsh interface portproxy` rules forwarding
+  `192.168.1.242:{9000,9001,8181,8182}` to the WSL2 VM's internal IP, plus
+  matching Windows Defender Firewall inbound allow rules for those ports.
+  Not attempted — this Windows session is not elevated
+  (`IsInRole(Administrator)` → `False`), so portproxy/firewall rules
+  couldn't be applied from here either.
 
 **Blast radius:** blocks NOS (demos 02–04) and OTF (demos 05–06) equally,
 since both depend on Teradata reaching MinIO/Polaris over `HOST_IP`. Demos
 00–01 (database/auth object creation, no external storage access) work
 fine right now.
+
+**Update (2026-08-19, full retest):** `wsl --shutdown` was run and mirrored
+networking is now confirmed active — `hostname -I` inside WSL shows
+`192.168.1.242` bound directly to a real interface (`eth4`, on the
+`192.168.1.0/24` subnet with the LAN gateway), not the old NAT-only
+`172.x` address. **This did not fix the problem.** Re-ran
+`CREATE FOREIGN TABLE ... LOCATION ('/s3/192.168.1.242:9000/raw/')` from
+BTEQ against live MinIO (confirmed healthy, port published on `0.0.0.0:9000`)
+and it hung exactly as before — killed after a 90s timeout.
+
+New diagnostic signal that narrows the cause: a connection attempt from
+*inside* WSL to its own mirrored LAN IP (`curl http://192.168.1.242:9000/...`)
+fails **instantly** with "Connection refused" — an active RST, meaning the
+packet reached the network stack and got a definite answer. Teradata's
+attempt to the same `IP:port` from across the LAN instead **hangs with no
+response at all**. Instant local refusal vs. silent remote hang is the
+signature of a stateful firewall dropping inbound packets, not a routing
+problem — routing is now confirmed fine (the IP is directly bound and
+locally reachable in principle).
+
+**Conclusion:** mirrored networking fixed the WSL2 topology piece, but the
+originally-identified fallback is very likely still needed: Windows
+Defender Firewall has no inbound allow rule for 9000/9001/8181/8182, so
+external LAN traffic (Teradata) is silently dropped even though the port
+is bound and locally-refusable. Still requires an elevated Windows
+PowerShell/cmd session to add the firewall rules — not available this
+session either.
 
 ---
 
@@ -71,6 +122,25 @@ own IP. On this WSL2 machine specifically, it means `create_iceberg.py`
 cannot fully succeed until item 1 is resolved, because the catalog's vended
 endpoint (correctly set to the real `HOST_IP` for Teradata's sake) is
 exactly the address WSL2 can't reach from itself.
+
+**Update (2026-08-19):** confirmed this is still broken even with mirrored
+networking active (see item 1's update) — `create_iceberg.py` failed with
+`curlCode: 7, Could not connect to server; ... 192.168.1.242 port 9000`
+while writing table data, despite the script itself using `localhost` for
+its own `s3.endpoint` config (it does — see the comment in
+`scripts/create_iceberg.py`); Polaris's vended per-table config still wins,
+as documented above. Root cause is narrower than "WSL2 NAT vs. mirrored
+routing": this Docker install is **Docker Desktop**, which runs containers
+inside a separate hidden `docker-desktop` WSL distro and relies on a
+Windows-side `localhost`-only relay to forward `127.0.0.1:<port>` into each
+attached WSL distro (this is what makes `curl localhost:9000` work from
+this distro). That relay does not extend to other addresses — including
+this distro's own mirrored LAN IP — so `192.168.1.242:9000` is unreachable
+from here regardless of WSL2's networking mode. Mirrored networking was
+necessary for item 1 but is not sufficient for this self-hairpin case, and
+there's no known WSL-side fix for it (would need Docker Desktop's "host
+networking" mode, or the portproxy/firewall fallback that gives Teradata a
+route without going through this loopback relay at all).
 
 ---
 
@@ -102,6 +172,20 @@ principal already exists with different credentials than what's in `.env`,
 `polaris-setup.sh` currently just assumes the configured ones are still
 valid, which was observed to be wrong during this session's testing.
 
+**Update (2026-08-19):** reproduced again on the very next full retest —
+`create_iceberg.py` failed with `401 Unauthorized` / `unauthorized_client`
+because `.env` still had a `POLARIS_SERVICE_CLIENT_ID`/`SECRET` pair from
+an earlier session, while Polaris (whose `polaris-db` Postgres volume had
+persisted) had already issued a different pair to the same-named
+`pyiceberg_service` principal. Verified directly by requesting an OAuth
+token with both credential pairs — the configured one got
+`unauthorized_client`, the one from the live `docker compose logs
+polaris-setup` output worked. Manually updated `.env` and
+`sql/teradata/05_otf_setup.sql`'s `polaris_catalog_auth` to the working
+pair (`clientId 8f944c70d19e4a46`) to unblock, exactly as predicted here.
+Two occurrences in two sessions — worth implementing the drift-detection
+fix below rather than continuing to patch this by hand.
+
 ---
 
 ## 4. `05_otf_setup.sql` claims Polaris+MinIO OTF reads aren't supported — needs clarification
@@ -128,7 +212,28 @@ trust either the comment or the documented past numbers without rerunning.
 
 ---
 
-## 5. OTF write-back engine bug — not investigated
+## 5. `reset_demo.sh` reports "database not found" when it still exists
+
+**New (2026-08-19):** during the full retest, `reset_demo.sh` printed
+`DROP DATABASE lakehouse_demo — not found, skipping`, but the very next
+`run_demo.sh` run's `00_setup_database.sql` failed with
+`*** Failure 5612 A user, database, role, or zone with the specified name
+already exists`. The database was never actually dropped — the "not
+found" message was wrong. Not yet root-caused (didn't dig into the
+detection query in `reset_demo.sh`'s step 1), but it means step 00 can't
+be trusted to be idempotent right now. Also noticed a leftover
+`sales_events_view` object in `lakehouse_demo` from an earlier session
+that isn't in `reset_demo.sh`'s drop list at all (it only drops
+`sales_events_nos_out_verify`, `sales_events_nos_out`, `sales_events_td`,
+`sales_events_nos`).
+
+**Workaround used this session:** none needed beyond skipping past the
+failed step — `01_nos_authorization.sql` and `02_nos_foreign_table.sql`
+ran fine against the already-existing database.
+
+---
+
+## 6. OTF write-back engine bug — not investigated
 
 `docs/demo-walkthrough.md`'s Known Limitations already note that
 `INSERT INTO lakehouse_iceberg.demo.sales_events` triggers a database
@@ -140,12 +245,39 @@ filing.
 
 ## Where to pick this back up
 
-1. Resolve item 1 (WSL2 mirrored networking or portproxy/firewall rules)
-   on the Windows host.
-2. Re-run `./reset_demo.sh && ./run_demo.sh` end-to-end.
+**Status after the 2026-08-19 full retest:** mirrored WSL2 networking is
+now active (item 1's original next step is done), but item 1 is still
+blocking — `./reset_demo.sh && ./run_demo.sh` was re-run end-to-end and
+got through steps 1–4 (Docker health, connectivity checks, TPT, NOS raw
+data generation) cleanly, then:
+- Step 5 (`create_iceberg.py`, OTF write from the Docker host) failed on
+  the item-2 self-hairpin issue.
+- Step 6 hit the item-5 stale-database-drop bug on `00_setup_database.sql`
+  (harmless — DB already existed), then `02_nos_foreign_table.sql`'s
+  `CREATE FOREIGN TABLE` hung and was killed after 90s — same symptom as
+  item 1's original report, now with a firewall-drop diagnosis instead of
+  a routing one.
+- Also re-hit item 3's credential drift live; fixed by updating `.env` and
+  `05_otf_setup.sql` to the credentials Polaris actually issued this
+  session (`clientId 8f944c70d19e4a46`) — see item 3's update.
+
+1. Resolve item 1 for real: get an elevated Windows PowerShell/cmd session
+   and add `netsh interface portproxy` rules forwarding
+   `192.168.1.242:{9000,9001,8181,8182}` to WSL2's internal IP, plus
+   matching Windows Defender Firewall inbound allow rules for those ports.
+   Mirrored networking alone (already done) was not sufficient — the new
+   evidence points at the firewall, not routing.
+2. Once item 1 is actually fixed, re-run `./reset_demo.sh && ./run_demo.sh`
+   end-to-end again. Expect step 5 to *still* fail on item 2 (self-hairpin
+   is a separate, Docker-Desktop-architecture issue that portproxy/firewall
+   fixes for item 1 won't touch) — that's expected and not a regression.
+   Step 6 should get further than this session did.
 3. If OTF (05–06) succeeds, item 4 is resolved — remove or correct the
    comment in `05_otf_setup.sql`.
 4. If catalog/principal state gets confusing again, consider implementing
-   the drift-detection fix from item 3 rather than manually deleting and
-   recreating the catalog by hand (as was done to unblock this session's
-   testing).
+   the drift-detection fix from item 3 rather than manually patching
+   `.env`/`05_otf_setup.sql` by hand each session — it's now bitten two
+   sessions in a row.
+5. Look into item 5 (`reset_demo.sh`'s wrong "database not found" message)
+   so step 00 is actually idempotent, and add `sales_events_view` to its
+   drop list.
