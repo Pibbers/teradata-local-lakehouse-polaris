@@ -1,6 +1,6 @@
 -- =============================================================
 -- 04_nos_writeback.sql
--- Write from a native Teradata table back to MinIO as Parquet.
+-- Write from a native Teradata table back to Silo as Parquet.
 --
 -- In TD 20.x, NOS write-back uses the WRITE_NOS TVF (Table Value Function):
 --   SELECT * FROM WRITE_NOS (ON (SELECT ...) USING LOCATION ... AUTHORIZATION ...) AS d
@@ -19,7 +19,7 @@ REPLACE AUTHORIZATION lakehouse_demo.minio_write_auth
   USER     'minioadmin'
   PASSWORD 'minioadmin';
 
--- Write NORTH region rows to MinIO using WRITE_NOS TVF.
+-- Write NORTH region rows to Silo using WRITE_NOS TVF.
 -- Returns one row per Parquet file written with NodeId, AmpId, Sequence,
 -- ObjectName (full S3 path), ObjectSize (bytes), RecordCount.
 SELECT * FROM WRITE_NOS (

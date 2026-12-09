@@ -6,13 +6,13 @@ This guide describes how to configure [**Teradata Express (TDExpress v20)**](htt
 
 * Apache Iceberg (read/write)
 * Delta Lake (read/write)
-* NOS-based access (MinIO / S3-compatible storage)
+* NOS-based access (Silo / S3-compatible storage)
 
 ## Prerequisites
 
 * TDExpress v20 running (VMware-based) — tested on Teradata v20.00.28.81
 * Root or sudo access to the node
-* Network connectivity to object storage (e.g., MinIO or S3)
+* Network connectivity to object storage (e.g., Silo or S3)
 * DNS working (or manually configured — see [DNS section](#configure-dns-if-required))
 
 ---
@@ -56,10 +56,10 @@ Declares that the platform has columnar capability licensed and enabled. TDExpre
 | 256 | NOS | EnablePHBRAggr | TRUE | FALSE |
 
 **Flag 101 — NOS HTTPS disable = TRUE**
-Forces NOS to use plain HTTP when connecting to object storage. MinIO in a lab/Docker environment typically runs on HTTP (port 9000) without TLS. Leaving this `FALSE` causes every NOS read/write to attempt an HTTPS handshake that will time out or be refused.
+Forces NOS to use plain HTTP when connecting to object storage. Silo in a lab/Docker environment typically runs on HTTP (port 9000) without TLS. Leaving this `FALSE` causes every NOS read/write to attempt an HTTPS handshake that will time out or be refused.
 
 **Flag 134 — AllowToForceS3pathstyle = TRUE**
-Allows NOS to use path-style S3 URLs (`http://host:port/bucket/key`) instead of virtual-hosted style (`http://bucket.host/key`). MinIO requires path-style addressing. Without this, bucket references in `LOCATION` clauses resolve incorrectly and return 403/404 errors.
+Allows NOS to use path-style S3 URLs (`http://host:port/bucket/key`) instead of virtual-hosted style (`http://bucket.host/key`). Silo requires path-style addressing. Without this, bucket references in `LOCATION` clauses resolve incorrectly and return 403/404 errors.
 
 **Flag 198 — EnableOFSSpool = FALSE**
 Disables writing OTF intermediate results to OFS (Object File System) spool. Keeping OFS spool disabled avoids unexpected I/O to object storage during query planning and reduces latency for short queries. Set to `FALSE` for lab/demo environments.
@@ -356,7 +356,7 @@ Look for: `TD_OTF_USER logon failed` (credentials wrong), `object already exists
 | Error 6301 on `SELECT FROM datalake.db.tbl` while HELP/TD_SNAPSHOTS work | OTF Java engine disabled or functions not installed | Verify 9 functions in TD_OTFDB (Diagnostic 1); check `IcebergEnabled`/`DeltaLakeEnabled` flags (Diagnostic 2); cycle JVM (Diagnostic 3) |
 | Cannot create partitioned NOS/Iceberg table | Columnar disabled | Enable flag 245 |
 | S3 access fails with TLS error | HTTPS not disabled | Set flag 101 = TRUE |
-| MinIO returns 403/404 | Path-style not enabled | Set flag 134 = TRUE |
+| Silo returns 403/404 | Path-style not enabled | Set flag 134 = TRUE |
 | Iceberg INSERT/UPDATE/DELETE rejected | MOTF disabled | Set flag 282 = FALSE |
 | DATALAKE queries fail at engine level | JavaOTFFlags / NativeOTFFlags not set | Set flags 732 and 733 (see cnsrun script) |
 | `[Error 5589] TD_ICEBERG_READ does not exist` | OTF install incomplete | Re-run `install.sh`; check install.log |

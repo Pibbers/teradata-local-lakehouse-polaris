@@ -4,7 +4,7 @@
 #
 # Runs once at stack startup to configure the Polaris catalog:
 #   1. Obtain a root OAuth2 token
-#   2. Create the Iceberg catalog (points to MinIO)
+#   2. Create the Iceberg catalog (points to Silo object storage)
 #   3. Create a service principal with known credentials
 #   4. Create principal role + catalog role
 #   5. Grant CATALOG_MANAGE_CONTENT privilege
@@ -26,9 +26,9 @@ CATALOG="${POLARIS_CATALOG_NAME:-lakehouse_catalog}"
 PRINCIPAL_NAME="pyiceberg_service"
 SVC_CLIENT_ID="${POLARIS_SERVICE_CLIENT_ID:-pyiceberg_service}"
 SVC_CLIENT_SECRET="${POLARIS_SERVICE_CLIENT_SECRET:-pyiceberg_secret}"
-MINIO_BUCKET="${MINIO_WAREHOUSE_BUCKET:-iceberg}"
-MINIO_EXT="${MINIO_EXTERNAL_ENDPOINT:-http://localhost:9000}"
-MINIO_INT="${MINIO_INTERNAL_ENDPOINT:-http://minio-server:9000}"
+S3_BUCKET="${S3_WAREHOUSE_BUCKET:-iceberg}"
+S3_EXT="${S3_EXTERNAL_ENDPOINT:-http://localhost:9000}"
+S3_INT="${S3_INTERNAL_ENDPOINT:-http://silo:9000}"
 
 ok()   { printf "  ✓  %s\n" "$*"; }
 info() { printf "  →  %s\n" "$*"; }
@@ -89,13 +89,13 @@ mgmt_post "/catalogs" "{
   \"type\": \"INTERNAL\",
   \"storageConfigInfo\": {
     \"storageType\": \"S3\",
-    \"allowedLocations\": [\"s3://${MINIO_BUCKET}/\"],
-    \"endpoint\": \"${MINIO_EXT}\",
-    \"endpointInternal\": \"${MINIO_INT}\",
+    \"allowedLocations\": [\"s3://${S3_BUCKET}/\"],
+    \"endpoint\": \"${S3_EXT}\",
+    \"endpointInternal\": \"${S3_INT}\",
     \"pathStyleAccess\": true
   },
   \"properties\": {
-    \"default-base-location\": \"s3://${MINIO_BUCKET}/warehouse/\"
+    \"default-base-location\": \"s3://${S3_BUCKET}/warehouse/\"
   }
 }"
 ok "Catalog: ${CATALOG}"

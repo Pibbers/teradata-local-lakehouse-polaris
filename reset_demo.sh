@@ -8,7 +8,7 @@
 #   Teradata  — all tables, foreign tables, auth objects
 #               (in lakehouse_demo AND TD_SERVER_DB), the
 #               DATALAKE, and the lakehouse_demo database
-#   MinIO     — all buckets; recreates raw + iceberg empty
+#   Silo      — all buckets; recreates raw + iceberg empty
 #   Polaris   — drops and re-creates the catalog namespace so
 #               all Iceberg table registrations are gone
 # =============================================================
@@ -127,25 +127,18 @@ done
 # Drop the user database last
 drop_td "DROP DATABASE lakehouse_demo"            "DROP DATABASE lakehouse_demo;"
 
-# ── 2. MinIO — wipe all buckets, recreate standard ones ───────
+# ── 2. Silo — wipe all buckets, recreate standard ones ───────
 hr
-echo -e "${BOLD}2/3  Reset MinIO object store${RESET}"
+echo -e "${BOLD}2/3  Reset Silo object store${RESET}"
 
-COMPOSE_PROJECT=$(docker compose config --format json 2>/dev/null \
-  | python3 -c "import sys,json; print(json.load(sys.stdin).get('name','td-local-lakehouse-polaris'))" \
-  2>/dev/null || basename "$(pwd)")
-
-DEMO_NET="${COMPOSE_PROJECT}_demo-net"
-
+# The Silo image bundles the mc client, so run it inside the running
+# silo container rather than pulling a separate client image.
 mc_cmd() {
-  docker run --rm \
-    --network "$DEMO_NET" \
-    --entrypoint sh \
-    minio/mc:latest \
-    -c "mc alias set local http://minio-server:9000 $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD --quiet && $1"
+  docker compose exec -T silo sh -c \
+    "mc alias set local http://127.0.0.1:9000 '$MINIO_ROOT_USER' '$MINIO_ROOT_PASSWORD' --quiet >/dev/null && $1"
 }
 
-info "Listing existing MinIO buckets..."
+info "Listing existing Silo buckets..."
 existing_buckets=$(mc_cmd "mc ls local/ --json 2>/dev/null" | python3 -c "
 import sys, json
 for line in sys.stdin:

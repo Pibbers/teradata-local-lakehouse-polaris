@@ -1,9 +1,9 @@
 -- =============================================================
 -- 01_nos_authorization.sql
--- Authorization object for NOS (Native Object Store) access to MinIO.
+-- Authorization object for NOS (Native Object Store) access to Silo.
 --
 -- TD 20.00.28.81: WITH OVERRIDE LOCATION ENDPOINT is not supported.
--- The MinIO host:port is embedded directly in the LOCATION path
+-- The Silo host:port is embedded directly in the LOCATION path
 -- in 02_nos_foreign_table.sql as /s3/192.168.1.231:9000/bucket/...
 -- =============================================================
 

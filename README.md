@@ -1,12 +1,12 @@
 # Teradata Local Lakehouse with Apache Polaris
 
-A Docker Compose-based development environment for building a local data lakehouse using Teradata, Apache Polaris (Iceberg REST catalog), and MinIO (S3-compatible object storage).
+A Docker Compose-based development environment for building a local data lakehouse using Teradata, Apache Polaris (Iceberg REST catalog), and Silo (S3-compatible object storage).
 
 ## Overview
 
 This project provides a containerized lakehouse foundation that integrates:
 - **Teradata Database** — External relational database (configured via `.env`)
-- **MinIO** — S3-compatible object storage for data lake files
+- **Silo** — S3-compatible object storage for data lake files
 - **Apache Polaris** — Iceberg REST catalog for cataloging data lake tables, backed by PostgreSQL
 - **TTU (Teradata Tools & Utilities)** — Tools and scripts for efficient data movement between systems including Teradata Parallel Transporter (TPT) and Teradata BTEQ
 
@@ -66,7 +66,7 @@ TD_USER=<your-username>
 TD_PASSWORD=<your-password>
 TD_DATABASE=lakehouse_demo
 
-# MinIO credentials (optional, defaults provided)
+# Silo credentials (optional, defaults provided)
 MINIO_ROOT_USER=minioadmin
 MINIO_ROOT_PASSWORD=minioadmin
 
@@ -88,12 +88,12 @@ pip install -r requirements.txt
 
 ### 4. Start Services
 
-Start MinIO only:
+Start Silo only:
 ```bash
-docker compose up -d minio minio-init
+docker compose up -d silo silo-init
 ```
 
-Start all services (MinIO, Polaris, PostgreSQL, TPT):
+Start all services (Silo, Polaris, PostgreSQL, TPT):
 ```bash
 docker compose up -d
 ```
@@ -115,14 +115,16 @@ docker compose down
 
 ## Service Details
 
-### MinIO (S3-Compatible Object Store)
+### Silo (S3-Compatible Object Store)
 
 **Purpose:** Provides S3-compatible storage for lakehouse data files.
+
+- **Image:** [`pgsty/silo`](https://github.com/pgsty/silo), a maintained, API-compatible fork of MinIO (the upstream `minio/minio` open-source image is no longer published). Pinned to a release tag; override with `SILO_IMAGE_TAG`. Silo keeps MinIO's `MINIO_*` environment variables, `/minio/*` routes and web console, so the variable names below are unchanged. The `mc` client is bundled in the image (`docker compose exec silo mc ...`).
 
 - **API Endpoint:** `http://localhost:9000` (or configured `MINIO_API_PORT`)
 - **Console UI:** `http://localhost:9001` (or configured `MINIO_CONSOLE_PORT`)
 - **Default Credentials:** minioadmin / minioadmin
-- **Storage Location:** Docker volume `minio-data:/data`
+- **Storage Location:** Docker volume `silo-data:/data`
 - **Buckets:** `raw` (NOS Parquet files), `iceberg` (Iceberg warehouse)
 
 ### Apache Polaris
@@ -175,7 +177,7 @@ docker compose down
 │   ├── demo-walkthrough.md      # Step-by-step demo explanation
 │   └── setup-td-express-20.md  # TDExpress OTF configuration guide
 ├── scripts/
-│   ├── generate_data.py         # Generates Parquet data → MinIO
+│   ├── generate_data.py         # Generates Parquet data → Silo
 │   └── create_iceberg.py        # Creates Iceberg table in Apache Polaris
 ├── sql/teradata/                # BTEQ scripts (run in order by run_demo.sh)
 │   ├── 00_setup_database.sql
@@ -191,7 +193,7 @@ docker compose down
 
 ## Common Tasks
 
-### View MinIO Console
+### View Silo Console
 
 ```bash
 open http://localhost:9001
@@ -205,7 +207,7 @@ open http://localhost:9001
 docker compose logs -f
 
 # Specific service
-docker compose logs -f minio
+docker compose logs -f silo
 docker compose logs -f polaris
 docker compose logs -f polaris-db
 ```
@@ -225,12 +227,12 @@ docker compose run --rm polaris-setup
 ### Stop Individual Service
 
 ```bash
-docker compose stop minio
+docker compose stop silo
 ```
 
 ### Reset the Demo
 
-Drop all Teradata objects, MinIO data, and the Polaris `demo` namespace so the demo can be re-run cleanly:
+Drop all Teradata objects, Silo data, and the Polaris `demo` namespace so the demo can be re-run cleanly:
 
 ```bash
 ./reset_demo.sh
@@ -238,7 +240,7 @@ Drop all Teradata objects, MinIO data, and the Polaris `demo` namespace so the d
 
 ### Full Environment Teardown
 
-Remove all containers and volumes (deletes all MinIO and Polaris/PostgreSQL data):
+Remove all containers and volumes (deletes all Silo and Polaris/PostgreSQL data):
 
 ```bash
 docker compose down -v
@@ -248,7 +250,7 @@ docker compose up -d
 ## Networking
 
 - **Network Name:** `demo-net` (bridge)
-- **Services communicate** internally by hostname (e.g., `polaris`, `minio-server`, `polaris-db`)
+- **Services communicate** internally by hostname (e.g., `polaris`, `silo`, `polaris-db`)
 - **External access** via localhost and configured ports
 - **Teradata connectivity** uses `HOST_IP` environment variable for NOS foreign tables and OTF
 
@@ -260,13 +262,13 @@ docker compose up -d
 
 ## Troubleshooting
 
-### MinIO health check fails
+### Silo health check fails
 ```bash
-# Check MinIO container logs
-docker compose logs minio
+# Check Silo container logs
+docker compose logs silo
 
-# Restart MinIO
-docker compose restart minio
+# Restart Silo
+docker compose restart silo
 ```
 
 ### Cannot connect to Teradata
@@ -288,7 +290,7 @@ docker compose restart minio
 ## Known Limitations
 
 - **OTF write-back is not supported** on TD 20.00.28.81 — `INSERT INTO` an Iceberg table via `DATALAKE` triggers a database engine bug. Use NOS write-back (`WRITE_NOS`) instead.
-- The MinIO host/port are hardcoded in several SQL scripts (`02_nos_foreign_table.sql`, `04_nos_writeback.sql`, `05_otf_setup.sql`) because `WITH OVERRIDE LOCATION ENDPOINT` isn't supported on this TD version — update them if `HOST_IP` changes.
+- The Silo host/port are hardcoded in several SQL scripts (`02_nos_foreign_table.sql`, `04_nos_writeback.sql`, `05_otf_setup.sql`) because `WITH OVERRIDE LOCATION ENDPOINT` isn't supported on this TD version — update them if `HOST_IP` changes.
 - The time-travel query in `06_otf_read_validation.sql` uses a hardcoded snapshot timestamp that must be updated after any `create_iceberg.py` re-run.
 
 See [docs/demo-walkthrough.md](docs/demo-walkthrough.md#known-limitations) for full details.
@@ -306,10 +308,11 @@ dev machines — see [docs/known-issues.md](docs/known-issues.md).
 | `TD_USER` | ✓ | — | Teradata username |
 | `TD_PASSWORD` | ✓ | — | Teradata password |
 | `TD_DATABASE` | — | lakehouse_demo | Teradata database name |
-| `MINIO_ROOT_USER` | — | minioadmin | MinIO admin username |
-| `MINIO_ROOT_PASSWORD` | — | minioadmin | MinIO admin password |
-| `MINIO_API_PORT` | — | 9000 | MinIO API port |
-| `MINIO_CONSOLE_PORT` | — | 9001 | MinIO console port |
+| `MINIO_ROOT_USER` | — | minioadmin | Silo admin username |
+| `MINIO_ROOT_PASSWORD` | — | minioadmin | Silo admin password |
+| `MINIO_API_PORT` | — | 9000 | Silo API port |
+| `MINIO_CONSOLE_PORT` | — | 9001 | Silo console port |
+| `SILO_IMAGE_TAG` | — | RELEASE.2026-12-07T07-00-00Z | `pgsty/silo` image tag |
 | `POLARIS_ROOT_CLIENT_ID` | — | root | Polaris root admin principal client ID |
 | `POLARIS_ROOT_CLIENT_SECRET` | ✓ | — | Polaris root admin principal client secret |
 | `POLARIS_CATALOG_NAME` | — | lakehouse_catalog | Polaris catalog name |

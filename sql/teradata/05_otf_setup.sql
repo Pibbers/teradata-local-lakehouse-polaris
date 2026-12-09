@@ -15,17 +15,17 @@
 --
 -- Table reference after setup: lakehouse_iceberg.demo.sales_events
 --
--- ─── IMPORTANT — LOCAL MINIO CONSTRAINT ──────────────────────
+-- ─── IMPORTANT — LOCAL SILO (S3-COMPATIBLE) CONSTRAINT ────────────────────
 -- rest_catalog_type('polaris') requires a cloud storage backend:
 --   AWS S3     → supported (Teradata DB 20.00.27.x / v27+)
 --   Azure ADLS → supported (v29+)
 --   GCS        → supported (v29+)
---   MinIO / on-prem S3-compatible → NOT supported via standard DDL
+--   Silo / on-prem S3-compatible → NOT supported via standard DDL
 --     (ref: Teradata OTF REST Catalog Phase 2 availability matrix,
 --      Feature #11: N/A — "Managed catalog by Teradata only")
 --
 -- This script is production-correct for AWS S3 deployments.
--- For local MinIO + Teradata OTF, use rest_catalog_type('gravitino')
+-- For local Silo + Teradata OTF, use rest_catalog_type('gravitino')
 -- instead — Gravitino supports on-prem S3-compatible storage (v27+).
 -- =============================================================
 
@@ -46,7 +46,7 @@ REPLACE AUTHORIZATION polaris_catalog_auth
   USER     '8f944c70d19e4a46'
   PASSWORD '6b415573b2343a66f1a2b569c3982ec3';
 
--- MinIO / S3 storage credentials
+-- Silo / S3 storage credentials
 REPLACE AUTHORIZATION minio_storage_auth
   AS DEFINER TRUSTED
   USER     'minioadmin'
@@ -67,11 +67,11 @@ DROP DATALAKE lakehouse_iceberg;
 -- catalog_location  : Polaris REST API endpoint
 -- idp_location      : Polaris OAuth2 token endpoint
 -- catalog_headers   : passes the Polaris realm name
--- storage_location  : Iceberg warehouse root in S3/MinIO
--- storage_region    : any value satisfies the AWS SDK; irrelevant for MinIO
+-- storage_location  : Iceberg warehouse root in S3/Silo
+-- storage_region    : any value satisfies the AWS SDK; irrelevant for Silo
 --
 -- NOTE: storage_location must be an s3:// URI pointing to an AWS S3 bucket
--- when using Polaris with Teradata OTF. MinIO is not supported at this time.
+-- when using Polaris with Teradata OTF. Silo is not supported at this time.
 CREATE DATALAKE lakehouse_iceberg
   EXTERNAL SECURITY DEFINER TRUSTED CATALOG polaris_catalog_auth,
   EXTERNAL SECURITY DEFINER TRUSTED STORAGE minio_storage_auth

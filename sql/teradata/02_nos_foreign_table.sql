@@ -1,6 +1,6 @@
 -- =============================================================
 -- 02_nos_foreign_table.sql
--- NOS foreign table over raw Parquet files in MinIO.
+-- NOS foreign table over raw Parquet files in Silo.
 --
 -- LOCATION uses /s3/host:port/bucket/ format because
 -- WITH OVERRIDE LOCATION ENDPOINT is not supported on TD 20.00.28.81.

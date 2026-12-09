@@ -1,5 +1,5 @@
 """
-Generate sales_events sample data and upload to MinIO raw bucket.
+Generate sales_events sample data and upload to Silo raw bucket.
 
 Layout:  raw/sales_events/YYYY/MM/DD/HH/sales_events_YYYYMMDD_HH.parquet
 
@@ -8,14 +8,14 @@ Usage:
     python scripts/generate_data.py
 
 This script runs on the Docker host (same machine as `docker compose`), so
-it talks to MinIO via localhost rather than HOST_IP — HOST_IP is the
+it talks to Silo via localhost rather than HOST_IP — HOST_IP is the
 address remote systems (Teradata) use to reach this host, which isn't
 necessarily reachable from the host itself (e.g. WSL2 NAT hairpinning).
 
 Environment variables (falls back to .env defaults):
-    MINIO_ROOT_USER      MinIO access key    (default: minioadmin)
-    MINIO_ROOT_PASSWORD  MinIO secret key    (default: minioadmin)
-    MINIO_API_PORT       MinIO API port      (default: 9000)
+    MINIO_ROOT_USER      Silo access key    (default: minioadmin)
+    MINIO_ROOT_PASSWORD  Silo secret key    (default: minioadmin)
+    MINIO_API_PORT       Silo API port      (default: 9000)
 """
 
 import os

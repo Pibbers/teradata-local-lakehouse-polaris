@@ -7,13 +7,13 @@
 #   1. Docker service health checks
 #   2. Network connectivity checks
 #   3. Start TPT container (if not running)
-#   4. Generate raw Parquet files → MinIO (NOS path)
+#   4. Generate raw Parquet files → Silo (NOS path)
 #   5. Create Iceberg table in Apache Polaris (OTF path)
 #   6. Run all Teradata SQL scripts via BTEQ in TPT container
 #
 # Prerequisites:
 #   pip install -r requirements.txt
-#   docker compose up -d       (minio + polaris healthy, polaris-setup completed)
+#   docker compose up -d       (silo + polaris healthy, polaris-setup completed)
 #   .env configured with TD_HOST, TD_USER, TD_PASSWORD
 # =============================================================
 
@@ -82,7 +82,7 @@ echo -e "${BOLD}1/6  Docker service health${RESET}"
 docker compose ps --format "table {{.Service}}\t{{.Status}}" 2>/dev/null \
   || fail "docker compose not available — run 'docker compose up -d' first"
 
-for svc in minio polaris; do
+for svc in silo polaris; do
   status=$(docker compose ps "$svc" --format "{{.Status}}" 2>/dev/null || echo "missing")
   if echo "$status" | grep -qi "healthy\|running"; then
     ok "$svc — $status"
@@ -114,12 +114,12 @@ echo -e "${BOLD}2/6  Connectivity checks${RESET}"
 ## its own externally-facing IP even though the service is up and remote
 ## clients can reach it fine.
 nc -zw3 localhost "$MINIO_API_PORT" 2>/dev/null \
-  && ok "MinIO API  localhost:$MINIO_API_PORT" \
-  || fail "Cannot reach MinIO at localhost:$MINIO_API_PORT"
+  && ok "Silo S3 API  localhost:$MINIO_API_PORT" \
+  || fail "Cannot reach Silo at localhost:$MINIO_API_PORT"
 
 curl -sf --max-time 5 "http://localhost:$MINIO_API_PORT/minio/health/live" \
-  && ok "MinIO health check" \
-  || fail "MinIO health endpoint did not respond"
+  && ok "Silo health check" \
+  || fail "Silo health endpoint did not respond"
 
 curl -sf --max-time 5 "http://localhost:$POLARIS_MGMT_PORT/q/health" | grep -q '"status": *"UP"' \
   && ok "Polaris REST catalog  localhost:$POLARIS_PORT" \
@@ -145,7 +145,7 @@ fi
 
 # ── 4. Generate raw Parquet data ──────────────────────────────
 hr
-echo -e "${BOLD}4/6  Generate raw sample data → MinIO (NOS path)${RESET}"
+echo -e "${BOLD}4/6  Generate raw sample data → Silo (NOS path)${RESET}"
 
 python3 scripts/generate_data.py \
   || fail "generate_data.py failed"
@@ -166,7 +166,7 @@ hr
 echo -e "${BOLD}6/6  Teradata SQL scripts via BTEQ${RESET}"
 
 run_bteq "00 — create lakehouse_demo database"    sql/teradata/00_setup_database.sql
-run_bteq "01 — NOS authorization (MinIO)"          sql/teradata/01_nos_authorization.sql
+run_bteq "01 — NOS authorization (Silo)"          sql/teradata/01_nos_authorization.sql
 run_bteq "02 — NOS foreign table"                  sql/teradata/02_nos_foreign_table.sql
 run_bteq "03 — NOS read + load to native table"    sql/teradata/03_nos_read_validation.sql
 run_bteq "04 — NOS write-back to object store"     sql/teradata/04_nos_writeback.sql
@@ -176,7 +176,7 @@ run_bteq "06 — OTF read + time travel validation"  sql/teradata/06_otf_read_va
 # ── Done ──────────────────────────────────────────────────────
 hr
 echo -e "${BOLD}Demo complete.${RESET}\n"
-echo "MinIO Console    : http://$HOST_IP:$MINIO_CONSOLE_PORT"
+echo "Silo Console     : http://$HOST_IP:$MINIO_CONSOLE_PORT"
 echo "  raw/sales_events/2024/...                  (NOS — 7 Parquet files)"
 echo "  raw/sales_events_north_export/             (NOS write-back)"
 echo "  iceberg/warehouse/demo/sales_events/       (Iceberg table)"

@@ -3,7 +3,7 @@ Create the sales_events Iceberg table in Apache Polaris (REST catalog) and popul
 
 Table:    demo.sales_events
 Catalog:  Apache Polaris REST catalog at http://localhost:8181/api/catalog
-Storage:  s3://iceberg/warehouse/demo/sales_events/ (MinIO)
+Storage:  s3://iceberg/warehouse/demo/sales_events/ (Silo)
 
 Table properties:
   write.format.default              = parquet
@@ -15,14 +15,14 @@ Usage:
     python scripts/create_iceberg.py
 
 This script runs on the Docker host (same machine as `docker compose`), so
-it talks to MinIO/Polaris via localhost rather than HOST_IP — HOST_IP is
+it talks to Silo/Polaris via localhost rather than HOST_IP — HOST_IP is
 the address remote systems (Teradata) use to reach this host, which isn't
 necessarily reachable from the host itself (e.g. WSL2 NAT hairpinning).
 
 Environment variables:
-    MINIO_ROOT_USER            MinIO access key              (default: minioadmin)
-    MINIO_ROOT_PASSWORD        MinIO secret key              (default: minioadmin)
-    MINIO_API_PORT             MinIO API port                (default: 9000)
+    MINIO_ROOT_USER            Silo access key              (default: minioadmin)
+    MINIO_ROOT_PASSWORD        Silo secret key              (default: minioadmin)
+    MINIO_API_PORT             Silo API port                (default: 9000)
     POLARIS_PORT               Polaris REST API port         (default: 8181)
     POLARIS_CATALOG_NAME       Polaris catalog name          (default: lakehouse_catalog)
     POLARIS_SERVICE_CLIENT_ID  OAuth2 client id              (default: pyiceberg_service)
@@ -120,10 +120,10 @@ def generate_arrow_batch(slot_index: int, year: int, month: int, day: int, hour:
 
 
 def main():
-    # Credential vending is not configured for local MinIO (STS not enabled),
-    # so we provide MinIO credentials directly to PyIceberg alongside the
+    # Credential vending is not configured for local Silo (STS not enabled),
+    # so we provide Silo credentials directly to PyIceberg alongside the
     # Polaris REST endpoint. Polaris handles metadata; PyIceberg accesses
-    # MinIO directly for the actual data files.
+    # Silo directly for the actual data files.
     catalog = load_catalog(
         "polaris",
         **{
@@ -134,7 +134,7 @@ def main():
             "scope":                        "PRINCIPAL_ROLE:ALL",
             "oauth2-server-uri":            f"http://localhost:{POLARIS_PORT}/api/catalog/v1/oauth/tokens",
             "header.Polaris-Realm":         "default-realm",
-            # Direct MinIO access (no credential vending)
+            # Direct Silo access (no credential vending)
             "s3.endpoint":                  f"http://localhost:{MINIO_PORT}",
             "s3.access-key-id":             MINIO_USER,
             "s3.secret-access-key":         MINIO_PASS,

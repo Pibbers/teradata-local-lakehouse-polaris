@@ -3,7 +3,7 @@ name: td-local-lakehouse-polaris
 # ============================================================
 # Teradata Local Lakehouse using Apache Polaris — Docker Compose
 # ============================================================
-# Start foundation only:   docker compose up -d minio minio-init
+# Start foundation only:   docker compose up -d silo silo-init
 # Start all services:      docker compose up -d
 # Bootstrap Polaris:       docker compose run --rm polaris-setup
 # Teradata database runs externally at TD_HOST (see .env)
@@ -20,14 +20,19 @@ networks:
     driver: bridge
 
 volumes:
-  minio-data:
+  silo-data:
   polaris-db-data:
 
 services:
-  # ─── MinIO (S3-compatible object store) ────────────────────
-  minio:
-    image: minio/minio:latest
-    hostname: minio-server
+  # ─── Silo (S3-compatible object store) ─────────────────────
+  # pgsty/silo is a maintained, API-compatible fork of MinIO (the upstream
+  # minio/minio open-source image is no longer published). It keeps the
+  # MINIO_* env vars, /minio/* routes, the full web console, and bundles
+  # the client as `mcli` with an `mc` alias. Pin a release tag for
+  # reproducibility; override with SILO_IMAGE_TAG in .env.
+  silo:
+    image: pgsty/silo:${SILO_IMAGE_TAG:-RELEASE.2026-12-07T07-00-00Z}
+    hostname: silo
     networks: [demo-net]
     restart: unless-stopped
     ports:
@@ -38,23 +43,24 @@ services:
       MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
     command: server /data --console-address ":9001"
     volumes:
-      - minio-data:/data
+      - silo-data:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "curl", "-sf", "http://localhost:9000/minio/health/live"]
       interval: 10s
       timeout: 5s
       retries: 10
       start_period: 10s
     logging: *default-logging
 
-  # ─── MinIO bucket initialisation ───────────────────────────
-  minio-init:
-    image: minio/mc:latest
+  # ─── Silo bucket initialisation ────────────────────────────
+  # Reuses the Silo image, which ships the `mc` client.
+  silo-init:
+    image: pgsty/silo:${SILO_IMAGE_TAG:-RELEASE.2026-12-07T07-00-00Z}
     networks: [demo-net]
-    container_name: minio-init
+    container_name: silo-init
     restart: "no"
     depends_on:
-      minio:
+      silo:
         condition: service_healthy
     environment:
       MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
@@ -64,7 +70,7 @@ services:
       - -c
       - |
         set -e
-        mc alias set local http://minio-server:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD}
+        mc alias set local http://silo:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD}
         mc ls local/raw     || mc mb local/raw
         mc ls local/iceberg || mc mb local/iceberg
         mc anonymous set download local/raw     || true
@@ -101,12 +107,12 @@ services:
     environment:
       # Root admin principal — format: realm,clientId,clientSecret
       POLARIS_BOOTSTRAP_CREDENTIALS: "default-realm,${POLARIS_ROOT_CLIENT_ID:-root},${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}"
-      # MinIO as S3-compatible storage (Polaris uses this internally to read/write metadata)
+      # Silo as S3-compatible storage (Polaris uses this internally to read/write metadata)
       AWS_ACCESS_KEY_ID: "${MINIO_ROOT_USER:-minioadmin}"
       AWS_SECRET_ACCESS_KEY: "${MINIO_ROOT_PASSWORD:-minioadmin}"
       AWS_REGION: "us-east-1"
-      AWS_ENDPOINT_URL_S3: "http://minio-server:9000"
-      AWS_ENDPOINT_URL_STS: "http://minio-server:9000"
+      AWS_ENDPOINT_URL_S3: "http://silo:9000"
+      AWS_ENDPOINT_URL_STS: "http://silo:9000"
       # PostgreSQL persistence (catalog state survives restarts)
       QUARKUS_DATASOURCE_JDBC_URL: "jdbc:postgresql://polaris-db:5432/polaris"
       QUARKUS_DATASOURCE_USERNAME: "${POLARIS_DB_USER:-polaris}"
@@ -117,7 +123,7 @@ services:
     depends_on:
       polaris-db:
         condition: service_healthy
-      minio-init:
+      silo-init:
         condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8182/q/health"]
@@ -146,9 +152,9 @@ services:
       POLARIS_CATALOG_NAME: "${POLARIS_CATALOG_NAME:-lakehouse_catalog}"
       POLARIS_SERVICE_CLIENT_ID: "${POLARIS_SERVICE_CLIENT_ID:-pyiceberg_service}"
       POLARIS_SERVICE_CLIENT_SECRET: "${POLARIS_SERVICE_CLIENT_SECRET:-pyiceberg_secret}"
-      MINIO_WAREHOUSE_BUCKET: "iceberg"
-      MINIO_EXTERNAL_ENDPOINT: "http://${HOST_IP:-localhost}:9000"
-      MINIO_INTERNAL_ENDPOINT: "http://minio-server:9000"
+      S3_WAREHOUSE_BUCKET: "iceberg"
+      S3_EXTERNAL_ENDPOINT: "http://${HOST_IP:-localhost}:${MINIO_API_PORT:-9000}"
+      S3_INTERNAL_ENDPOINT: "http://silo:9000"
     depends_on:
       polaris:
         condition: service_healthy
