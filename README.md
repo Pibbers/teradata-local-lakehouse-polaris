@@ -7,7 +7,7 @@ It demonstrates two ways Teradata can work with data in object storage:
 - **NOS (Native Object Storage)** — foreign-table reads of raw Parquet files, and write-back with `WRITE_NOS`. No catalog involved.
 - **OTF (Open Table Format)** — reading **and writing** Iceberg tables registered in Polaris through a Teradata `DATALAKE` object: snapshot history, time travel, `CREATE TABLE` / `INSERT` / `UPDATE` / `DELETE`, and a PyIceberg read-back of what Teradata wrote.
 
-**Last verified:** full `./reset_demo.sh && ./run_demo.sh` pass on 2026-12-09, including the OTF write-back (Demo 07), against Teradata **20.00.31.105** (TDExpress), `apache/polaris:latest` and `pgsty/silo` `RELEASE.2026-12-07T07-00-00Z`. The run was unattended: 06 now finds its time-travel snapshot at run time. Earlier passes used TD 20.00.28.81. OTF writes need 20.00.31.x: 20.00.28.81 hit an engine bug.
+**Last verified:** full `./reset_demo.sh && ./run_demo.sh` pass on 2026-12-09, including the OTF write-back (Demo 07), against Teradata (TDExpress) **20.00.31.x**, `apache/polaris:latest` and `pgsty/silo` `RELEASE.2026-12-07T07-00-00Z`. 
 
 ## Architecture
 
@@ -24,7 +24,7 @@ Two address spaces matter:
 
 - **Docker & Docker Compose** — [Install Docker](https://docs.docker.com/get-docker/)
 - **Python 3.9+** with pip, plus `curl` and `nc` on the host (used by `run_demo.sh`)
-- **Teradata Database 20.x with OTF enabled**, running externally (on-prem, cloud, or a TDExpress VM). For TDExpress, see [Teradata Express setup](#teradata-express-setup).
+- **Teradata Database 20.x with OTF enabled**, running externally (a TDExpress VM). For TDExpress, see [Teradata Express setup](#teradata-express-setup).
 - **Network path from Teradata to the Docker host** on TCP 9000 and 8181. On a Windows/WSL2 host this needs extra firewall configuration — see [Docker host on Windows / WSL2](#docker-host-on-windows--wsl2).
 
 ## Quick Start
@@ -170,7 +170,6 @@ Provides the `bteq` binary that `run_demo.sh` and `reset_demo.sh` use to run SQL
 ├── docs/
 │   ├── demo-walkthrough.md      # Stage-by-stage demo explanation
 │   ├── setup-td-express-20.md   # TDExpress OTF configuration guide
-│   ├── known-issues.md          # Open issues and resolved-issue history
 │   └── Local-Lakehouse-Docker.png  # Legacy (Hive/MinIO-era) diagram
 ├── scripts/
 │   ├── generate_data.py         # Raw Parquet → s3://raw/sales_events/ (NOS)

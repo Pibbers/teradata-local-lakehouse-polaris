@@ -10,7 +10,7 @@ This guide describes how to configure [**Teradata Express (TDExpress v20)**](htt
 
 ## Prerequisites
 
-* TDExpress v20 running (VMware-based). The flag set below was validated on 20.00.28.81, and the demo was last run end to end on 20.00.31.105.
+* TDExpress v20 running (VMware-based). 
 * Root or sudo access to the node
 * Network connectivity to object storage (e.g., Silo or S3)
 * DNS working (or manually configured — see [DNS section](#configure-dns-if-required))

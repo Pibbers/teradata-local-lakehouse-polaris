@@ -11,7 +11,6 @@ The demo shows two ways Teradata can access data stored in object storage:
 
 Running `./run_demo.sh` executes all seven stages in order. Each stage is described below.
 
-**Last verified:** full reset-and-run on 2026-12-09 against Teradata 20.00.31.105. Row counts below come from that run. Timestamps and snapshot IDs change on every run.
 
 ---
 
@@ -135,7 +134,7 @@ Object created: lakehouse_demo (database)
 
 Creates a `DEFINER TRUSTED` authorization object (`minio_nos_auth`) in `lakehouse_demo` that holds the Silo credentials used by `CREATE FOREIGN TABLE` to authenticate NOS reads.
 
-> **Note:** Teradata 20.x (tested on 20.00.28.81 and 20.00.31.105) doesn't support `WITH OVERRIDE LOCATION ENDPOINT`, so the Silo host and port are embedded directly in the `LOCATION` path (`/s3/<HOST_IP>:9000/raw/`) in Demos 02 and 04.
+
 
 ```
 Object created: lakehouse_demo.minio_nos_auth
@@ -337,4 +336,4 @@ All checks passed: Teradata's Iceberg writes are readable by PyIceberg.
 - **Literal values in the SQL.** `HOST_IP` appears in `02_nos_foreign_table.sql`, `04_nos_writeback.sql` and `05_otf_setup.sql` (`CATALOG_LOCATION`, `IDP_LOCATION`, `STORAGE_ENDPOINT`). Silo credentials appear in `01`, `04` and `05`, and the Polaris service credentials in `05`. Update them whenever `.env` changes.
 - **Polaris catalog endpoint.** The catalog's external S3 endpoint is taken from `HOST_IP` when the catalog is created and never changes afterwards. Teradata doesn't depend on it, because the DATALAKE sets `STORAGE_ENDPOINT` itself. `create_iceberg.py`, however, uses the vended endpoint. After a `HOST_IP` change, recreate the catalog (e.g. `docker compose down -v`).
 
-See [known-issues.md](known-issues.md) for details.
+
