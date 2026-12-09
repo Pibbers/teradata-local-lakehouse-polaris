@@ -122,8 +122,27 @@ if [ -z "$ACTUAL_CLIENT_ID" ] || [ "$ACTUAL_CLIENT_ID" = "$PRINCIPAL_RESP" ]; th
   # to the configured credentials, which is correct if this is a re-run.
   ACTUAL_CLIENT_ID="${SVC_CLIENT_ID}"
   ACTUAL_CLIENT_SECRET="${SVC_CLIENT_SECRET}"
-  warn "already exists: /principals (assuming configured credentials are still valid)"
+  info "Principal already exists"
 fi
+
+# Force the principal's credentials to the configured values. Polaris ignores
+# the clientId/clientSecret supplied at creation and issues its own, and a
+# principal persisted in polaris-db keeps whatever pair it was issued earlier —
+# either way .env and 05_otf_setup.sql drift out of sync (known-issues #3).
+# The reset endpoint accepts explicit credentials, so pin them on every run.
+RESET_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+  "${POLARIS_HOST}/api/management/v1/principals/${PRINCIPAL_NAME}/reset" \
+  -H "Authorization: Bearer ${ROOT_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"clientId\": \"${SVC_CLIENT_ID}\", \"clientSecret\": \"${SVC_CLIENT_SECRET}\"}")
+case "$RESET_CODE" in
+  2*)
+    ACTUAL_CLIENT_ID="${SVC_CLIENT_ID}"
+    ACTUAL_CLIENT_SECRET="${SVC_CLIENT_SECRET}"
+    ok "Principal credentials pinned to configured clientId ${SVC_CLIENT_ID}" ;;
+  *)
+    warn "credential reset returned ${RESET_CODE} — falling back to issued/configured credentials" ;;
+esac
 ok "Principal: ${PRINCIPAL_NAME}"
 
 # ── 4. Create principal role ─────────────────────────────────

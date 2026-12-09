@@ -38,9 +38,9 @@ DATABASE TD_SERVER_DB;
 -- Polaris OAuth2 service principal credentials.
 -- USER = POLARIS_SERVICE_CLIENT_ID, PASSWORD = POLARIS_SERVICE_CLIENT_SECRET
 -- (from .env — set by polaris-setup bootstrap)
--- NOTE: this Polaris version ignores the clientId/clientSecret supplied at
--- principal-creation time and generates its own — the values below MUST
--- match whatever polaris-setup actually returned (see .env).
+-- NOTE: polaris-setup pins the principal's credentials to the .env values
+-- (via the Polaris credential-reset API), so the values below just need to
+-- match POLARIS_SERVICE_CLIENT_ID / POLARIS_SERVICE_CLIENT_SECRET in .env.
 REPLACE AUTHORIZATION polaris_catalog_auth
   AS DEFINER TRUSTED
   USER     '8f944c70d19e4a46'

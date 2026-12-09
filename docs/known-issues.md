@@ -186,6 +186,16 @@ pair (`clientId 8f944c70d19e4a46`) to unblock, exactly as predicted here.
 Two occurrences in two sessions — worth implementing the drift-detection
 fix below rather than continuing to patch this by hand.
 
+**Fixed (2026-12-09) — credentials half only:** hit a third time after the
+MinIO → Silo migration required a fresh `polaris-db` volume
+(`unauthorized_client` from `create_iceberg.py`). `polaris-setup.sh` now
+calls `POST /api/management/v1/principals/{name}/reset` with the configured
+`POLARIS_SERVICE_CLIENT_ID`/`SECRET` on every run. Polaris honours the
+supplied pair on reset (verified on the current `apache/polaris:latest`, on
+both a fresh volume and a re-run), so `.env` and `05_otf_setup.sql` stay
+authoritative and no longer need hand-patching. The **storage endpoint**
+half of this issue (immutable `storageConfigInfo.endpoint`) is still open.
+
 ---
 
 ## 4. `05_otf_setup.sql` claims Polaris+MinIO OTF reads aren't supported — needs clarification
