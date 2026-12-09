@@ -87,7 +87,7 @@ docker compose up -d
 docker compose ps
 ```
 
-`docker compose up -d` starts Silo, creates the `raw` and `iceberg` buckets (`silo-init`), starts PostgreSQL and Polaris, then runs `polaris-setup` once to bootstrap the catalog. `run_demo.sh` also runs `polaris-setup` if it hasn't completed yet.
+`docker compose up -d` starts Silo, creates the `raw` and `iceberg` buckets (`silo-init`), starts PostgreSQL, creates the Polaris schema and root principal in it (`polaris-bootstrap`), starts Polaris, then runs `polaris-setup` once to bootstrap the catalog. `run_demo.sh` also runs `polaris-setup` if it hasn't completed yet.
 
 ### 5. Run the demo
 
@@ -124,11 +124,11 @@ To check whether a node is already configured, copy `scripts/validate-otf-setup.
 
 ### Apache Polaris
 
-- **Image:** `apache/polaris:latest`
+- **Image:** `apache/polaris:1.4.0` (pinned; `polaris-bootstrap` uses `apache/polaris-admin-tool` at the same version, so change both tags together)
 - **REST catalog API:** `http://localhost:8181/api/catalog` (OAuth2 token endpoint: `/api/catalog/v1/oauth/tokens`, realm `default-realm`)
 - **Management API / health:** `http://localhost:8182` (`/q/health`)
-- **Backend:** PostgreSQL (`polaris-db`). Catalog state survives restarts.
-- **Root principal:** bootstrapped from `POLARIS_ROOT_CLIENT_ID` / `POLARIS_ROOT_CLIENT_SECRET`
+- **Backend:** PostgreSQL (`polaris-db`) via `POLARIS_PERSISTENCE_TYPE=relational-jdbc`. Catalog state survives restarts.
+- **Root principal:** created by the `polaris-bootstrap` one-shot service from `POLARIS_ROOT_CLIENT_ID` / `POLARIS_ROOT_CLIENT_SECRET`. It runs on every `up` but only acts on an empty database, so changing these values later requires removing the `polaris-db-data-18` volume.
 
 ### polaris-setup (one-shot bootstrap)
 
@@ -145,8 +145,9 @@ The service principal is used by both `create_iceberg.py` and Teradata's `DATALA
 
 ### PostgreSQL (Polaris backend)
 
-- **Service:** `polaris-db` (`postgres:15`), volume `polaris-db-data`
+- **Service:** `polaris-db` (`postgres:18`), volume `polaris-db-data-18` mounted at `/var/lib/postgresql` (PostgreSQL 18+ images keep data in `/var/lib/postgresql/18/docker`)
 - **Database / user:** `polaris` / `POLARIS_DB_USER` (default `polaris`)
+- **Upgrading from an older checkout:** earlier versions used `postgres:15` with volume `polaris-db-data`, and Polaris kept its catalog in memory, so that volume holds no catalog data. Run `./reset_demo.sh` and `./run_demo.sh` to rebuild the catalog, then remove the old volume with `docker volume rm td-local-lakehouse-polaris_polaris-db-data`.
 
 ### tpt (Teradata Tools & Utilities)
 
@@ -160,7 +161,7 @@ Provides the `bteq` binary that `run_demo.sh` and `reset_demo.sh` use to run SQL
 ```
 .
 ├── README.md
-├── docker-compose.yml           # Silo, silo-init, polaris-db, polaris, polaris-setup, tpt
+├── docker-compose.yml           # Silo, silo-init, polaris-db, polaris-bootstrap, polaris, polaris-setup, tpt
 ├── .env.example                 # Environment template (copy to .env, git-ignored)
 ├── requirements.txt             # Python deps for the host scripts
 ├── run_demo.sh                  # End-to-end demo runner
@@ -194,7 +195,7 @@ Provides the `bteq` binary that `run_demo.sh` and `reset_demo.sh` use to run SQL
 
 ```bash
 # Logs
-docker compose logs -f polaris          # or silo, polaris-db, polaris-setup
+docker compose logs -f polaris          # or silo, polaris-db, polaris-bootstrap, polaris-setup
 
 # Health
 curl -sf http://localhost:8182/q/health               # Polaris
@@ -263,7 +264,7 @@ DHCP can change the Windows host's LAN IP. When it does, update `HOST_IP`, the S
 | `FOR SNAPSHOT AS OF 123...` fails with `Failure 3707` | Snapshot IDs must be string literals | `FOR SNAPSHOT AS OF '123...'` |
 | OTF `INSERT`/`UPDATE`/`DELETE` rejected or engine error (step 07) | MOTF disabled, Iceberg writes off, or TD older than 20.00.31.x | [setup-td-express-20.md](docs/setup-td-express-20.md) flags 732 and 282; upgrade |
 | `verify_iceberg_writes.py` fails | Teradata's writes don't match the source data, or 07 didn't run | Re-run 07, then the script; it prints each mismatching row |
-| Polaris unhealthy / `polaris-setup` errors | DB not up, or bad root secret | `docker compose ps polaris-db`, `docker compose logs polaris polaris-setup` |
+| Polaris unhealthy / `polaris-setup` errors | DB not up, `polaris-bootstrap` failed, or bad root secret | `docker compose ps -a polaris-db polaris-bootstrap`, `docker compose logs polaris-bootstrap polaris polaris-setup` |
 | Cannot connect to Teradata | `TD_HOST` / credentials / firewall | Check `.env`; `nc -zv <TD_HOST> 1025` |
 
 ## Known Limitations
