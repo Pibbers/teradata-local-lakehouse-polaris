@@ -11,28 +11,7 @@ It demonstrates two ways Teradata can work with data in object storage:
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  subgraph host["Docker host (docker compose, network demo-net)"]
-    silo[("Silo<br/>S3 API :9000<br/>console :9001")]
-    polaris["Apache Polaris<br/>REST catalog :8181<br/>mgmt + health :8182"]
-    pg[("PostgreSQL<br/>polaris-db")]
-    setup["polaris-setup<br/>(one-shot bootstrap)"]
-    tpt["tpt<br/>(BTEQ runner)"]
-  end
-  py["Host Python scripts<br/>generate_data.py<br/>create_iceberg.py"]
-  td[("Teradata Database<br/>(external, TD_HOST)")]
-
-  polaris --> pg
-  polaris -- "table metadata" --> silo
-  setup -- "catalog, principal,<br/>roles, namespace" --> polaris
-  py -- "Parquet (localhost:9000)" --> silo
-  py -- "Iceberg commits (localhost:8181)" --> polaris
-  tpt -- "BTEQ :1025" --> td
-  td -- "NOS: HOST_IP:9000" --> silo
-  td -- "OTF catalog + OAuth: HOST_IP:8181" --> polaris
-  td -- "OTF data files: HOST_IP:9000" --> silo
-```
+![Architecture diagram](docs/Local-Lakehouse-Polaris-Docker.jpeg)
 
 Two address spaces matter:
 
