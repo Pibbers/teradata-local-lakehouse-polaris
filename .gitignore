@@ -7,3 +7,4 @@
 
 # Python Virtual Environment
 .venv
+scripts/__pycache__/iceberg_catalog.cpython-312.pyc

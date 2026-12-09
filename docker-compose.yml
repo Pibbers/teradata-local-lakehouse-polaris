@@ -21,7 +21,7 @@ networks:
 
 volumes:
   silo-data:
-  polaris-db-data:
+  polaris-db-data-18:
 
 services:
   # ─── Silo (S3-compatible object store) ─────────────────────
@@ -78,7 +78,7 @@ services:
 
   # ─── PostgreSQL (Apache Polaris metadata backend) ───────────
   polaris-db:
-    image: postgres:15
+    image: postgres:18
     hostname: polaris-db
     networks: [demo-net]
     environment:
@@ -86,7 +86,8 @@ services:
       POSTGRES_USER: "${POLARIS_DB_USER:-polaris}"
       POSTGRES_PASSWORD: "${POLARIS_DB_PASSWORD:-polaris}"
     volumes:
-      - polaris-db-data:/var/lib/postgresql/data
+      # PG18+ images keep data in /var/lib/postgresql/<major>/docker; mount the parent.
+      - polaris-db-data-18:/var/lib/postgresql
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "${POLARIS_DB_USER:-polaris}"]
       interval: 10s
@@ -95,9 +96,44 @@ services:
       start_period: 15s
     logging: *default-logging
 
+  # ─── Polaris realm bootstrap (relational-jdbc) ─────────────
+  # Creates the Polaris schema in polaris-db and the root principal.
+  # The server only self-bootstraps with in-memory persistence. Keep this image
+  # tag in step with the polaris image: the tool writes the schema the server reads.
+  polaris-bootstrap:
+    image: apache/polaris-admin-tool:1.4.0
+    platform: linux/amd64
+    container_name: polaris-bootstrap
+    restart: "no"
+    networks: [demo-net]
+    environment:
+      POLARIS_PERSISTENCE_TYPE: "relational-jdbc"
+      QUARKUS_DATASOURCE_JDBC_URL: "jdbc:postgresql://polaris-db:5432/polaris"
+      QUARKUS_DATASOURCE_USERNAME: "${POLARIS_DB_USER:-polaris}"
+      QUARKUS_DATASOURCE_PASSWORD: "${POLARIS_DB_PASSWORD:-polaris}"
+      POLARIS_ROOT_CREDENTIAL: "default-realm,${POLARIS_ROOT_CLIENT_ID:-root},${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}"
+    # Runs on every 'up'. The tool exits non-zero if the realm already exists, so
+    # treat that case as success; any other failure still stops polaris starting.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        out=$$(java -jar /deployments/polaris-admin-tool.jar bootstrap \
+                 --realm=default-realm --credential="$${POLARIS_ROOT_CREDENTIAL}" 2>&1)
+        rc=$$?
+        if [ $$rc -eq 0 ]; then echo "Realm bootstrapped."; exit 0; fi
+        if echo "$$out" | grep -q "already been bootstrapped"; then
+          echo "Realm already bootstrapped; nothing to do."; exit 0
+        fi
+        echo "$$out"; exit $$rc
+    depends_on:
+      polaris-db:
+        condition: service_healthy
+    logging: *default-logging
+
   # ─── Apache Polaris (Iceberg REST catalog) ─────────────────
   polaris:
-    image: apache/polaris:latest
+    image: apache/polaris:1.4.0
     platform: linux/amd64
     hostname: polaris
     networks: [demo-net]
@@ -113,7 +149,9 @@ services:
       AWS_REGION: "us-east-1"
       AWS_ENDPOINT_URL_S3: "http://silo:9000"
       AWS_ENDPOINT_URL_STS: "http://silo:9000"
-      # PostgreSQL persistence (catalog state survives restarts)
+      # PostgreSQL persistence (catalog state survives restarts).
+      # Polaris defaults to in-memory; the datasource is only used with relational-jdbc.
+      POLARIS_PERSISTENCE_TYPE: "relational-jdbc"
       QUARKUS_DATASOURCE_JDBC_URL: "jdbc:postgresql://polaris-db:5432/polaris"
       QUARKUS_DATASOURCE_USERNAME: "${POLARIS_DB_USER:-polaris}"
       QUARKUS_DATASOURCE_PASSWORD: "${POLARIS_DB_PASSWORD:-polaris}"
@@ -123,6 +161,8 @@ services:
     depends_on:
       polaris-db:
         condition: service_healthy
+      polaris-bootstrap:
+        condition: service_completed_successfully
       silo-init:
         condition: service_completed_successfully
     healthcheck:

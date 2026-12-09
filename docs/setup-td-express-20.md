@@ -5,7 +5,6 @@
 This guide describes how to configure [**Teradata Express (TDExpress v20)**](https://downloads.teradata.com/download/database/teradata-express/vmware) to support **Open Table Formats (OTF)**, including:
 
 * Apache Iceberg (read/write)
-* Delta Lake (read/write)
 * NOS-based access (Silo / S3-compatible storage)
 
 ## Prerequisites
