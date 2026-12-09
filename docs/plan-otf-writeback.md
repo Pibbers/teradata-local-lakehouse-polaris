@@ -4,9 +4,9 @@ Branch: `feature/otf-write-demo` · Drafted 2026-12-09
 
 ## Status: implemented 2026-12-09
 
-Built as planned. Verified with `reset_demo.sh` + `run_demo.sh`; 06 stopped on the stale time-travel literal (#8), so the literal was updated and 06, 07 and the verifier were re-run. 07 was also run twice in a row to confirm it's safe to re-run. Changes from the plan:
+Built as planned. The first verification run stopped at 06 on the stale time-travel literal (#8), which was then fixed. An unattended `./reset_demo.sh && ./run_demo.sh` now passes end to end. 07 was also run twice in a row to confirm it's safe to re-run. Changes from the plan:
 - 07's de-duplication of `sales_events_td` prefers the NOS copy, and the verifier checks the native summary rows against the raw NOS Parquet rather than Iceberg. The reason is a pre-existing data mismatch on `event_id` 5001 (known-issues #9).
-- The time-travel follow-up (#8) is still open. It blocks an unattended `run_demo.sh`.
+- #8 is fixed: 06 generates its time-travel queries from `TD_SNAPSHOTS()` at run time (snapshot ID and timestamp forms).
 - Fixed `reset_demo.sh`'s misreporting of Teradata drops, which was the root cause of #5. Logged a related leftover-auth-object issue as #10.
 - The missing-OTF-table DROP error is 7825, ignored only around that one statement.
 

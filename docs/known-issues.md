@@ -1,6 +1,6 @@
 # Known Issues
 
-Status as of **2026-12-09**. A full `./reset_demo.sh && ./run_demo.sh` pass completed end to end (NOS 00–04, OTF read 05–06, OTF write 07 and the PyIceberg check) against Teradata 20.00.31.105 on a WSL2 Docker host. As always, the 06 time-travel timestamp had to be updated mid-run (#8).
+Status as of **2026-12-09**. A full `./reset_demo.sh && ./run_demo.sh` pass completed end to end (NOS 00–04, OTF read 05–06, OTF write 07 and the PyIceberg check) against Teradata 20.00.31.105 on a WSL2 Docker host. The run was unattended (#8 fixed).
 
 | # | Issue | Status |
 |---|---|---|
@@ -12,7 +12,7 @@ Status as of **2026-12-09**. A full `./reset_demo.sh && ./run_demo.sh` pass comp
 | 5 | `reset_demo.sh` reported "database not found" when it still existed | **Resolved** (misleading grep fixed; see note) |
 | 6 | OTF write-back engine bug | **Resolved** (doesn't occur on 20.00.31.105; Demo 07 added) |
 | 7 | PyIceberg deflate manifests break Teradata's OTF reader | **Resolved** (uncompressed manifests) |
-| 8 | Hardcoded time-travel timestamp goes stale on every run | **Open** (manual step after each run; blocks an unattended run) |
+| 8 | Hardcoded time-travel timestamp goes stale on every run | **Resolved** (06 generates the queries from `TD_SNAPSHOTS()`) |
 | 9 | NOS and Iceberg copies of `event_id` 5001 differ | **Open** (cause unknown, harmless) |
 | 10 | `reset_demo.sh` leaves auth objects in `TD_SERVER_DB` | **Open** (harmless: 05 uses `REPLACE AUTHORIZATION`) |
 
@@ -31,16 +31,6 @@ Status as of **2026-12-09**. A full `./reset_demo.sh && ./run_demo.sh` pass comp
 **Workaround:** after a `HOST_IP` change, recreate the catalog. Either run `docker compose down -v && docker compose up -d`, which wipes all Silo and Polaris data, or delete the catalog through the management API and re-run `polaris-setup`.
 
 **Suggested fix (not implemented):** have `polaris-setup` GET the existing catalog, compare `storageConfigInfo.endpoint` with the computed external endpoint, and if they differ, recreate the catalog with a clear warning.
-
-### 8. Hardcoded time-travel timestamp
-
-`06_otf_read_validation.sql` query 6 uses `FOR SNAPSHOT AS OF TIMESTAMP '<literal>'`. `create_iceberg.py` drops and recreates the table on every `run_demo.sh`, so the snapshot times change every run. The literal has to be updated by hand to fall between the 5th and 6th `committed_at` values from `TD_SNAPSHOTS()`.
-
-The literal is currently `2026-12-09 12:56:33.34`, between the 5th (12:56:33.260 UTC) and 6th (12:56:33.420 UTC) snapshots of the table built on 2026-12-09. It was verified on TD 20.00.31.105 to return 25,000 rows. Teradata interprets the literal as UTC here.
-
-On a fresh build the stale literal predates every snapshot, so 06 fails with `Failure 6302 ... Cannot find snapshot at or before ...` and `run_demo.sh` stops before 07. Update the literal, then re-run 06, 07 and `verify_iceberg_writes.py`.
-
-**Suggested fix (not implemented):** pick the snapshot dynamically. One option is a BTEQ two-step: `.EXPORT REPORT` a generated `SELECT ... FOR SNAPSHOT AS OF '<id>'` built from `TD_SNAPSHOTS()` (5th row by `timestampMSecs`), then `.RUN` it. Snapshot IDs must be quoted string literals; a bare integer fails with 3707.
 
 ### 9. NOS and Iceberg copies of `event_id` 5001 differ
 
@@ -134,3 +124,14 @@ Things learned along the way:
 **Cause:** a PyIceberg 0.11.1 bug. `pyiceberg/avro/codecs/deflate.py` builds raw deflate as `zlib.compress(data)[2:-1]`. That strips only 1 of zlib's 4 Adler-32 trailer bytes, leaving 3 bytes of garbage after every Avro block. Python and Java inflaters ignore trailing bytes; Teradata's reader doesn't.
 
 **Fix:** `create_iceberg.py` sets `write.avro.compression-codec = null`, so manifests are written uncompressed (commit `f910f70`). Revisit this if a later PyIceberg release fixes the codec.
+
+### 8. Hardcoded time-travel timestamp
+
+`06_otf_read_validation.sql` used `FOR SNAPSHOT AS OF TIMESTAMP '<literal>'`. `create_iceberg.py` drops and recreates the table on every `run_demo.sh`, so the snapshot times changed every run, and the literal had to be updated by hand. On a fresh build the stale literal predated every snapshot, so 06 failed with `Failure 6302 ... Cannot find snapshot at or before ...` and `run_demo.sh` stopped before 07.
+
+**Fix (2026-12-09):** 06 now generates its time-travel queries at run time. BTEQ `.EXPORT REPORT`s two `SELECT`s built from `TD_SNAPSHOTS()` (5th row by `timestampMSecs`) to `/tmp/bteq_06_time_travel.sql` in the tpt container, then `.RUN`s that file. One query uses the snapshot ID, the other the commit timestamp. Verified with an unattended `./reset_demo.sh && ./run_demo.sh`: both return 25,000. BTEQ details that matter:
+- The ID must be a quoted string literal (`AS OF '<id>'`); a bare integer fails with 3707.
+- `timestampMSecs` is epoch milliseconds in UTC. `TO_TIMESTAMP(ms / 1000)` gives the seconds, and the remainder is appended as `.mmm`.
+- `.SET FORMAT OFF` and `.SET TITLEDASHES OFF` with `(TITLE '')` keep page headers and titles out of the exported file.
+- `.EXPORT` **appends** to an existing file, so the script runs `.OS rm -f` on it first.
+- After a nested `.RUN` reaches EOF, BTEQ returns to **stdin**, not the calling file. The time-travel step must therefore stay last in 06.

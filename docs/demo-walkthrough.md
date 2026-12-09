@@ -107,7 +107,7 @@ The table is unpartitioned, format-version 2, with Snappy Parquet data files. It
 
 Manifests are written **uncompressed** (`write.avro.compression-codec = null`). PyIceberg's deflate codec leaves trailing bytes after each Avro block. Teradata's reader rejects them, and filtered queries then fail with `Error 4952 ... Error while decompressing AVRO data`.
 
-Because the table is recreated on every run, its snapshot timestamps change each time. See the time-travel note in Demo 06.
+Because the table is recreated on every run, its snapshot IDs and timestamps change each time. Demo 06 looks them up at run time.
 
 This table is accessed by Teradata through the `DATALAKE` object created in Demo 05.
 
@@ -267,8 +267,8 @@ Runs seven queries in sequence:
 3. **Load July-01 data into native table** — inserts the 10,000 Iceberg rows for 2024-07-01 into `sales_events_td`, which already holds 35,000 NOS rows. After this step, `sales_events_td` contains 45,000 rows. An explicit column list is required because `sales_events_td` was originally created from the NOS foreign table and includes virtual path columns (`Location`, `dir1`–`dir4`, `var5`) that do not exist in the Iceberg table.
 4. **Snapshot history** — queries `TD_SNAPSHOTS()` to list all available Iceberg snapshots. Expects 7 snapshots (one per batch written by `create_iceberg.py`).
 5. **Operation history** — queries `TD_HISTORY()` to show the table operation log.
-6. **Time travel** — queries the table `FOR SNAPSHOT AS OF TIMESTAMP` at a point between the 5th and 6th snapshots. Expects 25,000 rows (5 × 5,000). **The timestamp is hardcoded** and the table is rebuilt on every `run_demo.sh`. After each run, take the 5th and 6th `committed_at` values from query 4's output, put a timestamp between them in the script, and re-run 06. If the timestamp is earlier than the first snapshot, the query fails or returns nothing.
-7. **Cross-source comparison** — union of NOS and Iceberg row counts in a single result. Note that the NOS table (`/raw/`) covers both the original `sales_events/` files and the `sales_events_north_export/` write-back directory, so its count will be higher than the raw 35,000.
+6. **Cross-source comparison** — union of NOS and Iceberg row counts in a single result. Note that the NOS table (`/raw/`) covers both the original `sales_events/` files and the `sales_events_north_export/` write-back directory, so its count will be higher than the raw 35,000.
+7. **Time travel** — queries the table as of the 5th snapshot twice: `FOR SNAPSHOT AS OF '<snapshot-id>'` and `FOR SNAPSHOT AS OF TIMESTAMP '<5th commit time>'`. Both expect 25,000 rows (5 × 5,000). The table is rebuilt on every run, so the script doesn't hardcode either value. BTEQ `.EXPORT`s the two queries, generated from `TD_SNAPSHOTS()`, to `/tmp/bteq_06_time_travel.sql` inside the tpt container, then `.RUN`s that file. The output shows the generated queries with that run's snapshot ID and timestamp. This step must stay last in the file, because BTEQ returns to stdin, not to the calling file, after a nested `.RUN`.
 
 ### Demo 07 — OTF Write-back
 
@@ -335,7 +335,6 @@ All checks passed: Teradata's Iceberg writes are readable by PyIceberg.
 - **OTF writes need TD 20.00.31.x.** On 20.00.28.81, `INSERT INTO lakehouse_iceberg.demo.sales_events` triggered a database engine bug. `MERGE` isn't supported on OTF tables.
 - **Re-running 06 after 07** shows 40,000 Iceberg rows instead of 35,000, because 07 appended 2024-07-02.
 - **Literal values in the SQL.** `HOST_IP` appears in `02_nos_foreign_table.sql`, `04_nos_writeback.sql` and `05_otf_setup.sql` (`CATALOG_LOCATION`, `IDP_LOCATION`, `STORAGE_ENDPOINT`). Silo credentials appear in `01`, `04` and `05`, and the Polaris service credentials in `05`. Update them whenever `.env` changes.
-- **Hardcoded time-travel timestamp** in Demo 06. Update it after every `create_iceberg.py` run (see query 6 above).
 - **Polaris catalog endpoint.** The catalog's external S3 endpoint is taken from `HOST_IP` when the catalog is created and never changes afterwards. Teradata doesn't depend on it, because the DATALAKE sets `STORAGE_ENDPOINT` itself. `create_iceberg.py`, however, uses the vended endpoint. After a `HOST_IP` change, recreate the catalog (e.g. `docker compose down -v`).
 
 See [known-issues.md](known-issues.md) for details.
