@@ -38,6 +38,7 @@ POLARIS_CATALOG_NAME="${POLARIS_CATALOG_NAME:-lakehouse_catalog}"
 BOLD="\033[1m"; RED="\033[31m"; GREEN="\033[32m"; YELLOW="\033[33m"; RESET="\033[0m"
 ok()   { echo -e "${GREEN}  ✓  $*${RESET}"; }
 skip() { echo -e "${YELLOW}  -  $*${RESET}"; }
+fail() { echo -e "${RED}  ✗  $*${RESET}"; }   # reports but keeps resetting
 info() { echo -e "${YELLOW}  →  $*${RESET}"; }
 hr()   { echo -e "\n${BOLD}═══════════════════════════════════════${RESET}"; }
 
@@ -198,15 +199,24 @@ else
 
     AUTH_HEADER="Authorization: Bearer ${SVC_TOKEN:-$ROOT_TOKEN}"
 
-    # Drop table if it exists
+    # Drop table if it exists. A purge drop makes Polaris read the table's
+    # metadata.json first — but step 2 has already wiped the buckets, so it
+    # fails with 400 "Location does not exist" and leaves a stale entry that
+    # breaks the next create_iceberg.py run. Fall back to a plain drop, which
+    # only removes the catalog entry (the files are already gone).
     info "Dropping Iceberg table: demo.sales_events"
+    TABLE_URL="http://localhost:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces/demo/tables/sales_events"
     HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
-      "http://localhost:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces/demo/tables/sales_events?purgeRequested=true" \
-      -H "$AUTH_HEADER" 2>/dev/null || echo "000")
+      "${TABLE_URL}?purgeRequested=true" -H "$AUTH_HEADER" 2>/dev/null || echo "000")
+    case "$HTTP_CODE" in
+      2*|404) : ;;
+      *) HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+           "$TABLE_URL" -H "$AUTH_HEADER" 2>/dev/null || echo "000") ;;
+    esac
     case "$HTTP_CODE" in
       2*)  ok "Dropped table: demo.sales_events" ;;
       404) skip "Table demo.sales_events not found" ;;
-      *)   skip "Table drop returned $HTTP_CODE" ;;
+      *)   fail "Table drop returned $HTTP_CODE — a stale entry will break create_iceberg.py" ;;
     esac
 
     # Drop namespace
