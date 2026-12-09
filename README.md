@@ -18,7 +18,7 @@ Two address spaces matter:
 - **`localhost`**: the host scripts (`run_demo.sh`, `reset_demo.sh`, `scripts/*.py`) run on the Docker host and talk to Silo/Polaris via `localhost`.
 - **`HOST_IP`**: Teradata runs elsewhere on the network and reaches Silo and Polaris through the Docker host's LAN IP. Teradata needs inbound access to **9000** (Silo) and **8181** (Polaris).
 
-> `docs/Local-Lakehouse-Docker.png` is the original diagram from the Hive Metastore/MinIO version of this project and is no longer accurate.
+
 
 ## Prerequisites
 
