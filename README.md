@@ -5,9 +5,9 @@ A Docker Compose environment that stands up a local data lakehouse next to an ex
 It demonstrates two ways Teradata can work with data in object storage:
 
 - **NOS (Native Object Storage)** — foreign-table reads of raw Parquet files, and write-back with `WRITE_NOS`. No catalog involved.
-- **OTF (Open Table Format)** — reading an Iceberg table registered in Polaris through a Teradata `DATALAKE` object, including snapshot history and time travel.
+- **OTF (Open Table Format)** — reading **and writing** Iceberg tables registered in Polaris through a Teradata `DATALAKE` object: snapshot history, time travel, `CREATE TABLE` / `INSERT` / `UPDATE` / `DELETE`, and a PyIceberg read-back of what Teradata wrote.
 
-**Last verified:** full `./reset_demo.sh && ./run_demo.sh` pass on 2026-12-09 against Teradata **20.00.31.105** (TDExpress), `apache/polaris:latest` and `pgsty/silo` `RELEASE.2026-12-07T07-00-00Z`. Earlier passes used TD 20.00.28.81.
+**Last verified:** full `./reset_demo.sh && ./run_demo.sh` pass on 2026-12-09, including the OTF write-back (Demo 07), against Teradata **20.00.31.105** (TDExpress), `apache/polaris:latest` and `pgsty/silo` `RELEASE.2026-12-07T07-00-00Z`. The 06 time-travel timestamp was updated mid-run as usual (see [Known Limitations](#known-limitations)). Earlier passes used TD 20.00.28.81. OTF writes need 20.00.31.x: 20.00.28.81 hit an engine bug.
 
 ## Architecture
 
@@ -102,7 +102,7 @@ docker compose ps
 
 ## Teradata Express setup
 
-On [**Teradata Express (TDExpress v20)**](https://downloads.teradata.com/download/database/teradata-express/vmware), OTF needs one-time configuration before Demos 05–06 will work.
+On [**Teradata Express (TDExpress v20)**](https://downloads.teradata.com/download/database/teradata-express/vmware), OTF needs one-time configuration before Demos 05–07 will work. Demo 07 (OTF writes) also needs `JavaOTFFlags = 0` and `DisableMOTF = FALSE`.
 
 To check whether a node is already configured, copy `scripts/validate-otf-setup.sh` to the TDExpress node and run it there as root. It checks the Columnar licence flag, the 9 `TD_OTFDB` functions and the OTF feature flags. Exit code `0` means ready, `1` means setup is needed and `2` means the checks couldn't run.
 
@@ -177,6 +177,8 @@ Provides the `bteq` binary that `run_demo.sh` and `reset_demo.sh` use to run SQL
 ├── scripts/
 │   ├── generate_data.py         # Raw Parquet → s3://raw/sales_events/ (NOS)
 │   ├── create_iceberg.py        # Iceberg table demo.sales_events via Polaris (OTF)
+│   ├── iceberg_catalog.py       # Shared PyIceberg connection to Polaris + Silo
+│   ├── verify_iceberg_writes.py # PyIceberg read-back of Teradata's Iceberg writes (07)
 │   └── validate-otf-setup.sh    # Run ON the TDExpress node: is OTF configured?
 └── sql/teradata/                # BTEQ scripts, run in order by run_demo.sh
     ├── 00_setup_database.sql
@@ -185,7 +187,8 @@ Provides the `bteq` binary that `run_demo.sh` and `reset_demo.sh` use to run SQL
     ├── 03_nos_read_validation.sql
     ├── 04_nos_writeback.sql
     ├── 05_otf_setup.sql
-    └── 06_otf_read_validation.sql
+    ├── 06_otf_read_validation.sql
+    └── 07_otf_writeback.sql
 ```
 
 `data/` and `tpt/` are created on demand as bind mounts for the tpt container.
@@ -205,6 +208,9 @@ docker compose run --rm polaris-setup
 
 # Browse buckets
 open http://localhost:9001     # Silo console
+
+# Re-check Teradata's Iceberg writes from PyIceberg (after 07)
+python3 scripts/verify_iceberg_writes.py
 
 # Reset demo state (Teradata objects, Silo buckets, Polaris demo namespace)
 ./reset_demo.sh
@@ -255,7 +261,11 @@ DHCP can change the Windows host's LAN IP. When it does, update `HOST_IP`, the S
 | Filtered OTF query fails with `Error 4952 ... Error while decompressing AVRO data` | Iceberg manifests written with PyIceberg's deflate codec | `create_iceberg.py` sets `write.avro.compression-codec=null`; rebuild the table |
 | `create_iceberg.py` fails with `400` in `table_exists` after a reset | Stale table entry left in Polaris | Fixed in `reset_demo.sh` (falls back to a non-purge drop); re-run `./reset_demo.sh` |
 | `Error 6301` on `SELECT` while `HELP DATALAKE` works | OTF functions/flags missing on Teradata | [setup-td-express-20.md](docs/setup-td-express-20.md) diagnostics, `validate-otf-setup.sh` |
-| Time-travel query returns 0 rows or an error | Hardcoded timestamp predates the current snapshots | Update it from `TD_SNAPSHOTS()` output |
+| Time-travel query fails with `Failure 6302 ... Cannot find snapshot at or before ...` (step 06) | Hardcoded timestamp predates the current snapshots | Update it from `TD_SNAPSHOTS()` output, then re-run 06 and 07 |
+| `DROP TABLE` on an OTF table fails with `Failure 4893 ... requires the PURGE ALL or NO PURGE option` | OTF drops must say what happens to the files | `DROP TABLE dl.db.t PURGE ALL` (catalog entry + files) or `NO PURGE` (catalog entry only) |
+| `FOR SNAPSHOT AS OF 123...` fails with `Failure 3707` | Snapshot IDs must be string literals | `FOR SNAPSHOT AS OF '123...'` |
+| OTF `INSERT`/`UPDATE`/`DELETE` rejected or engine error (step 07) | MOTF disabled, Iceberg writes off, or TD older than 20.00.31.x | [setup-td-express-20.md](docs/setup-td-express-20.md) flags 732 and 282; upgrade |
+| `verify_iceberg_writes.py` fails | Teradata's writes don't match the source data, or 07 didn't run | Re-run 07, then the script; it prints each mismatching row |
 | Polaris unhealthy / `polaris-setup` errors | DB not up, or bad root secret | `docker compose ps polaris-db`, `docker compose logs polaris polaris-setup` |
 | Cannot connect to Teradata | `TD_HOST` / credentials / firewall | Check `.env`; `nc -zv <TD_HOST> 1025` |
 
@@ -263,7 +273,8 @@ DHCP can change the Windows host's LAN IP. When it does, update `HOST_IP`, the S
 
 - **Literal values in SQL:** the Teradata scripts embed `HOST_IP`, Silo credentials and the Polaris service credentials (see [Quick Start step 2](#2-make-the-teradata-sql-match-env)).
 - **Time-travel timestamp is hardcoded** in `06_otf_read_validation.sql` and must be updated after every `create_iceberg.py` run. It has to fall between the 5th and 6th snapshot times shown by `TD_SNAPSHOTS()`.
-- **OTF write-back is not demonstrated.** `INSERT INTO` an Iceberg table via `DATALAKE` triggered a database engine bug on TD 20.00.28.81 and hasn't been retested on 20.00.31.105. The demo uses NOS write-back (`WRITE_NOS`) instead.
+- **OTF writes need TD 20.00.31.x or later.** On 20.00.28.81, `INSERT INTO` an Iceberg table triggered a database engine bug. `MERGE` isn't supported on OTF tables.
+- **Run order matters for 06.** 07 appends a 2024-07-02 slot to `demo.sales_events`, so re-running 06 on its own after 07 shows 40,000 rows instead of 35,000. Time travel to the 5th snapshot still returns 25,000.
 - **Polaris catalog storage endpoint is set once.** It's set from `HOST_IP` when the catalog is created and doesn't change afterwards; `polaris-setup` doesn't detect drift.
 - **`TD_DATABASE` is informational:** the SQL scripts always use `lakehouse_demo`.
 

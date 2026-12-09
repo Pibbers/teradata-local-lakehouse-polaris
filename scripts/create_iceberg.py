@@ -15,28 +15,15 @@ Usage:
     pip install -r requirements.txt
     python scripts/create_iceberg.py
 
-This script runs on the Docker host (same machine as `docker compose`), so
-it talks to Silo/Polaris via localhost rather than HOST_IP — HOST_IP is
-the address remote systems (Teradata) use to reach this host, which isn't
-necessarily reachable from the host itself (e.g. WSL2 NAT hairpinning).
-
-Environment variables:
-    MINIO_ROOT_USER            Silo access key              (default: minioadmin)
-    MINIO_ROOT_PASSWORD        Silo secret key              (default: minioadmin)
-    MINIO_API_PORT             Silo API port                (default: 9000)
-    POLARIS_PORT               Polaris REST API port         (default: 8181)
-    POLARIS_CATALOG_NAME       Polaris catalog name          (default: lakehouse_catalog)
-    POLARIS_SERVICE_CLIENT_ID  OAuth2 client id              (default: pyiceberg_service)
-    POLARIS_SERVICE_CLIENT_SECRET  OAuth2 client secret      (default: pyiceberg_secret)
+Connection settings (Polaris, Silo, credentials) come from iceberg_catalog.py,
+which documents the environment variables it reads.
 """
 
-import os
 import random
 from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pyarrow as pa
-from pyiceberg.catalog import load_catalog
 from pyiceberg.schema import Schema
 from pyiceberg.types import (
     LongType, TimestampType, DateType, IntegerType,
@@ -45,15 +32,9 @@ from pyiceberg.types import (
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.table.sorting import SortOrder
 
-random.seed(42)
+from iceberg_catalog import get_catalog
 
-MINIO_USER    = os.getenv("MINIO_ROOT_USER",              "minioadmin")
-MINIO_PASS    = os.getenv("MINIO_ROOT_PASSWORD",          "minioadmin")
-MINIO_PORT    = os.getenv("MINIO_API_PORT",               "9000")
-POLARIS_PORT  = os.getenv("POLARIS_PORT",                 "8181")
-CATALOG_NAME  = os.getenv("POLARIS_CATALOG_NAME",         "lakehouse_catalog")
-CLIENT_ID     = os.getenv("POLARIS_SERVICE_CLIENT_ID",    "pyiceberg_service")
-CLIENT_SECRET = os.getenv("POLARIS_SERVICE_CLIENT_SECRET","pyiceberg_secret")
+random.seed(42)
 
 NAMESPACE  = "demo"
 TABLE_NAME = "sales_events"
@@ -121,28 +102,7 @@ def generate_arrow_batch(slot_index: int, year: int, month: int, day: int, hour:
 
 
 def main():
-    # Credential vending is not configured for local Silo (STS not enabled),
-    # so we provide Silo credentials directly to PyIceberg alongside the
-    # Polaris REST endpoint. Polaris handles metadata; PyIceberg accesses
-    # Silo directly for the actual data files.
-    catalog = load_catalog(
-        "polaris",
-        **{
-            "type":                         "rest",
-            "uri":                          f"http://localhost:{POLARIS_PORT}/api/catalog",
-            "warehouse":                    CATALOG_NAME,
-            "credential":                   f"{CLIENT_ID}:{CLIENT_SECRET}",
-            "scope":                        "PRINCIPAL_ROLE:ALL",
-            "oauth2-server-uri":            f"http://localhost:{POLARIS_PORT}/api/catalog/v1/oauth/tokens",
-            "header.Polaris-Realm":         "default-realm",
-            # Direct Silo access (no credential vending)
-            "s3.endpoint":                  f"http://localhost:{MINIO_PORT}",
-            "s3.access-key-id":             MINIO_USER,
-            "s3.secret-access-key":         MINIO_PASS,
-            "s3.path-style-access":         "true",
-            "s3.ssl-enabled":               "false",
-        },
-    )
+    catalog = get_catalog()
 
     if (NAMESPACE,) not in catalog.list_namespaces():
         catalog.create_namespace(

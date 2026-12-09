@@ -44,13 +44,13 @@ SELECT * FROM TD_SNAPSHOTS(ON lakehouse_iceberg.demo.sales_events) AS snapshots;
 SELECT * FROM TD_HISTORY(ON lakehouse_iceberg.demo.sales_events) AS history;
 
 -- 6. Time travel — query as of the 5th snapshot (first 5 of 7 appends = 25,000 rows).
---    Snapshots were committed (UTC) on 2026-12-09 at 12:10:37.499, .674, .905,
---    38.079, 38.247, 38.419, 38.589 — the value below sits between the 5th
---    (38.247) and 6th (38.419), so it resolves to the 5th snapshot. Re-running
+--    Snapshots were committed (UTC) on 2026-12-09 at 12:56:32.613, .766, .927,
+--    33.094, 33.260, 33.420, 33.590 — the value below sits between the 5th
+--    (33.260) and 6th (33.420), so it resolves to the 5th snapshot. Re-running
 --    create_iceberg.py changes these times; check TD_SNAPSHOTS() and update.
 SELECT COUNT(*) AS rows_at_snapshot_5
 FROM   lakehouse_iceberg.demo.sales_events
-FOR SNAPSHOT AS OF TIMESTAMP '2026-12-09 12:10:38.330000';
+FOR SNAPSHOT AS OF TIMESTAMP '2026-12-09 12:56:33.340000';
 
 -- 7. Cross-source comparison: NOS count vs Iceberg count
 --    Note: NOS table covers /raw/ root so picks up sales_events_north_export/ too.
