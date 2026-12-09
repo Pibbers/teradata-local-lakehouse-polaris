@@ -22,7 +22,7 @@ if [[ -f .env ]]; then
 fi
 
 HOST_IP="${HOST_IP:-192.168.1.242}"
-TD_HOST="${TD_HOST:-192.168.1.199}"
+TD_HOST="${TD_HOST:-192.168.1.159}"
 TD_USER="${TD_USER:-dbc}"
 TD_PASSWORD="${TD_PASSWORD:-dbc}"
 MINIO_ROOT_USER="${MINIO_ROOT_USER:-minioadmin}"

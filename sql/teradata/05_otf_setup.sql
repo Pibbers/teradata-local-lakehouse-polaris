@@ -15,18 +15,13 @@
 --
 -- Table reference after setup: lakehouse_iceberg.demo.sales_events
 --
--- ─── IMPORTANT — LOCAL SILO (S3-COMPATIBLE) CONSTRAINT ────────────────────
--- rest_catalog_type('polaris') requires a cloud storage backend:
---   AWS S3     → supported (Teradata DB 20.00.27.x / v27+)
---   Azure ADLS → supported (v29+)
---   GCS        → supported (v29+)
---   Silo / on-prem S3-compatible → NOT supported via standard DDL
---     (ref: Teradata OTF REST Catalog Phase 2 availability matrix,
---      Feature #11: N/A — "Managed catalog by Teradata only")
---
--- This script is production-correct for AWS S3 deployments.
--- For local Silo + Teradata OTF, use rest_catalog_type('gravitino')
--- instead — Gravitino supports on-prem S3-compatible storage (v27+).
+-- ─── LOCAL SILO (S3-COMPATIBLE) STORAGE ──────────────────────────────────
+-- rest_catalog_type('polaris') works against local Silo (verified on
+-- TD 20.00.31.105) as long as the DATALAKE sets STORAGE_ENDPOINT,
+-- S3_PATH_STYLE_ACCESS and S3_SSL_ENABLED. Teradata does NOT pick up the
+-- s3.endpoint that Polaris vends in its table config: without
+-- STORAGE_ENDPOINT, data-file reads go to real AWS S3 and fail with
+-- Error 6321 "OTF Error: ... Service: S3, Status Code: 403".
 -- =============================================================
 
 -- Suppress "object not found" on DROP DATALAKE so re-runs are safe
@@ -69,9 +64,7 @@ DROP DATALAKE lakehouse_iceberg;
 -- catalog_headers   : passes the Polaris realm name
 -- storage_location  : Iceberg warehouse root in S3/Silo
 -- storage_region    : any value satisfies the AWS SDK; irrelevant for Silo
---
--- NOTE: storage_location must be an s3:// URI pointing to an AWS S3 bucket
--- when using Polaris with Teradata OTF. Silo is not supported at this time.
+-- storage_endpoint  : Silo S3 API, as reachable from Teradata
 CREATE DATALAKE lakehouse_iceberg
   EXTERNAL SECURITY DEFINER TRUSTED CATALOG polaris_catalog_auth,
   EXTERNAL SECURITY DEFINER TRUSTED STORAGE minio_storage_auth
@@ -84,8 +77,13 @@ USING
   IDP_TYPE          ('custom')
   IDP_LOCATION      ('http://192.168.1.242:8181/api/catalog/v1/oauth/tokens')
   IDP_TOKEN_SCOPE   ('PRINCIPAL_ROLE:ALL')
-  STORAGE_LOCATION  ('s3://iceberg/warehouse/')
-  STORAGE_REGION    ('us-east-1')
+  STORAGE_LOCATION     ('s3://iceberg/warehouse/')
+  -- Without STORAGE_ENDPOINT Teradata ignores the s3.endpoint Polaris
+  -- vends and sends data-file reads to real AWS S3 (Error 6321, S3 403).
+  STORAGE_ENDPOINT     ('http://192.168.1.242:9000')
+  S3_PATH_STYLE_ACCESS ('true')
+  S3_SSL_ENABLED       ('false')
+  STORAGE_REGION       ('us-east-1')
 TABLE FORMAT iceberg;
 
 -- Verify: lists Polaris namespaces visible in the catalog.

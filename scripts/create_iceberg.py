@@ -8,6 +8,7 @@ Storage:  s3://iceberg/warehouse/demo/sales_events/ (Silo)
 Table properties:
   write.format.default              = parquet
   write.parquet.compression-codec   = snappy
+  write.avro.compression-codec      = null   (uncompressed manifests; see below)
   format-version                    = 2
 
 Usage:
@@ -166,6 +167,12 @@ def main():
         properties={
             "write.format.default":               "parquet",
             "write.parquet.compression-codec":    "snappy",
+            # Write manifests/manifest lists uncompressed. PyIceberg's deflate
+            # Avro codec strips only 1 of zlib's 4 trailer bytes, leaving 3
+            # bytes of garbage after each block. Java/Python decoders ignore
+            # it, but Teradata's native OTF reader fails filtered queries with
+            # Error 4952 "Error while decompressing AVRO data".
+            "write.avro.compression-codec":       "null",
             "write.target-file-size-bytes":       "134217728",
             "format-version":                     "2",
         },

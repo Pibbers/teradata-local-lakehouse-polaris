@@ -50,7 +50,7 @@ SELECT * FROM TD_HISTORY(ON lakehouse_iceberg.demo.sales_events) AS history;
 --    changes these times; check TD_SNAPSHOTS() output and update accordingly.
 SELECT COUNT(*) AS rows_at_snapshot_5
 FROM   lakehouse_iceberg.demo.sales_events
-FOR SNAPSHOT AS OF TIMESTAMP '2026-07-06 19:50:34.500000';
+FOR SNAPSHOT AS OF TIMESTAMP '2026-12-09 12:01:44.280000';
 
 -- 7. Cross-source comparison: NOS count vs Iceberg count
 --    Note: NOS table covers /raw/ root so picks up sales_events_north_export/ too.

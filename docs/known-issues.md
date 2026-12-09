@@ -101,6 +101,25 @@ is bound and locally-refusable. Still requires an elevated Windows
 PowerShell/cmd session to add the firewall rules — not available this
 session either.
 
+**Fixed (2026-12-09):** a Windows firewall rule `MinIO 9000 LAN` had been
+added at some point, so NOS (port 9000) worked, but OTF step 05 failed with
+`Error 7825 ... ICEBERG_IMPORT ... Connect to http://192.168.1.242:8181
+failed: Connection timed out` — no rule existed for Polaris. Fixed by
+running these from an **elevated** Windows PowerShell (the second rule
+covers WSL's mirrored-mode Hyper-V firewall, whose `DefaultInboundAction`
+is `Block`; the VMCreatorId is WSL's, from `Get-NetFirewallHyperVVMSetting`):
+
+```powershell
+New-NetFirewallRule -DisplayName "Polaris 8181-8182 LAN" -Direction Inbound -Protocol TCP -LocalPort 8181,8182 -Action Allow -Profile Any
+New-NetFirewallRule -DisplayName "Silo console 9001 LAN" -Direction Inbound -Protocol TCP -LocalPort 9001 -Action Allow -Profile Any
+New-NetFirewallHyperVRule -Name "WSL-Lakehouse-In" -DisplayName "WSL lakehouse ports" -Direction Inbound `
+  -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts 8181,8182,9000,9001 -Action Allow
+```
+
+Verified from the Teradata node:
+`curl http://192.168.1.242:8181/api/catalog/v1/config` → `401` (reachable;
+401 is expected without a token). No portproxy needed with mirrored mode.
+
 ---
 
 ## 2. WSL2 can't hairpin to its own LAN IP — FIXED IN CODE, but shapes local testing
@@ -220,6 +239,16 @@ possibilities:
 actually complete, this will resolve itself empirically. Until then, don't
 trust either the comment or the documented past numbers without rerunning.
 
+**Resolved (2026-12-09, TD 20.00.31.105):** the comment was wrong — the
+DDL was missing options. With `STORAGE_ENDPOINT('http://<HOST_IP>:9000')`,
+`S3_PATH_STYLE_ACCESS('true')` and `S3_SSL_ENABLED('false')` (as the old
+Hive-catalog DDL had), `rest_catalog_type('polaris')` reads from local Silo
+fine: `COUNT(*)` on `lakehouse_iceberg.demo.sales_events` returned 35000.
+Without them, `HELP DATALAKE` works (catalog only) but data-file reads fail
+with `Error 6321 OTF Error: null (Service: S3, Status Code: 403 ...)` — the
+AWS-style request ID shows Teradata went to real AWS S3, ignoring the
+`s3.endpoint` Polaris vends. Header comment in `05_otf_setup.sql` corrected.
+
 ---
 
 ## 5. `reset_demo.sh` reports "database not found" when it still exists
@@ -250,6 +279,26 @@ ran fine against the already-existing database.
 engine bug on TD 20.00.28.81. Not investigated this session — still open
 whether this is version-specific, already tracked upstream, or worth
 filing.
+
+---
+
+## 7. PyIceberg deflate manifests break Teradata's native OTF reader — FIXED
+
+**Symptom (2026-12-09, TD 20.00.31.105):** in `06_otf_read_validation.sql`,
+`COUNT(*)` works but the filtered aggregate (statement 2) fails with
+`Error 4952 Native Object Store internal error: Exception while building
+manifest file descriptors: Error while decompressing AVRO data`.
+
+**Root cause:** a PyIceberg 0.11.1 bug. `pyiceberg/avro/codecs/deflate.py`
+builds raw deflate as `zlib.compress(data)[2:-1]`, which strips 1 of zlib's
+4 Adler-32 trailer bytes and leaves 3 bytes of garbage after every Avro block
+(confirmed on a real manifest: trailing `a5fc4d` after end of stream).
+Python/Java inflaters ignore trailing bytes; Teradata's native reader does not.
+
+**Fix:** `create_iceberg.py` now sets `write.avro.compression-codec = null`
+(uncompressed manifests). Rebuilding the table changes snapshot timestamps,
+so the time-travel timestamp in `06_otf_read_validation.sql` was updated too
+(still hardcoded — see the walkthrough's Known Limitations).
 
 ---
 
