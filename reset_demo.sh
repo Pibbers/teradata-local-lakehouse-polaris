@@ -9,8 +9,9 @@
 #               (in lakehouse_demo AND TD_SERVER_DB), the
 #               DATALAKE, and the lakehouse_demo database
 #   Silo      — all buckets; recreates raw + iceberg empty
-#   Polaris   — drops and re-creates the catalog namespace so
-#               all Iceberg table registrations are gone
+#   Polaris   — drops every table in the demo namespace (incl. the
+#               ones Teradata created), then drops and re-creates
+#               the namespace so all registrations are gone
 # =============================================================
 
 set -euo pipefail
@@ -58,11 +59,14 @@ drop_td() {
     } | docker compose exec -T tpt bteq 2>&1
   ) || true
 
-  if echo "$bteq_output" | grep -qi "does not exist\|Object not found\|not found\|3807\|5495"; then
+  # Match BTEQ's "*** Failure|Error <code>" lines only: BTEQ echoes the
+  # ".SET ERRORLEVEL 3807 ..." commands above, so bare "3807" or "Error"
+  # patterns matched every drop (known-issues #5).
+  if echo "$bteq_output" | grep -qiE "\*\*\* (Failure|Error) (3802|3807|5495)\b|does not exist"; then
     skip "$desc — not found, skipping"
-  elif echo "$bteq_output" | grep -qi "Failure\|Error"; then
+  elif echo "$bteq_output" | grep -qE "\*\*\* (Failure|Error) [0-9]+"; then
     echo -e "${RED}  ✗  $desc — unexpected error:${RESET}"
-    echo "$bteq_output" | grep -i "Failure\|Error" | head -3
+    echo "$bteq_output" | grep -E "\*\*\* (Failure|Error) [0-9]+" | head -3
   else
     ok "$desc"
   fi
@@ -199,25 +203,45 @@ else
 
     AUTH_HEADER="Authorization: Bearer ${SVC_TOKEN:-$ROOT_TOKEN}"
 
-    # Drop table if it exists. A purge drop makes Polaris read the table's
-    # metadata.json first — but step 2 has already wiped the buckets, so it
-    # fails with 400 "Location does not exist" and leaves a stale entry that
-    # breaks the next create_iceberg.py run. Fall back to a plain drop, which
-    # only removes the catalog entry (the files are already gone).
-    info "Dropping Iceberg table: demo.sales_events"
-    TABLE_URL="http://localhost:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces/demo/tables/sales_events"
-    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
-      "${TABLE_URL}?purgeRequested=true" -H "$AUTH_HEADER" 2>/dev/null || echo "000")
-    case "$HTTP_CODE" in
-      2*|404) : ;;
-      *) HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
-           "$TABLE_URL" -H "$AUTH_HEADER" 2>/dev/null || echo "000") ;;
-    esac
-    case "$HTTP_CODE" in
-      2*)  ok "Dropped table: demo.sales_events" ;;
-      404) skip "Table demo.sales_events not found" ;;
-      *)   fail "Table drop returned $HTTP_CODE — a stale entry will break create_iceberg.py" ;;
-    esac
+    # Drop every table in the namespace: demo.sales_events (PyIceberg) and
+    # demo.sales_daily_summary (created by Teradata in 07), plus anything
+    # else left behind. Polaris refuses to drop a non-empty namespace.
+    #
+    # A purge drop makes Polaris read the table's metadata.json first — but
+    # step 2 has already wiped the buckets, so it fails with 400 "Location
+    # does not exist" and leaves a stale entry that breaks the next
+    # create_iceberg.py run. Fall back to a plain drop, which only removes
+    # the catalog entry (the files are already gone).
+    NS_URL="http://localhost:$POLARIS_PORT/api/catalog/v1/${POLARIS_CATALOG_NAME}/namespaces/demo"
+    table_names=$(curl -s --max-time 10 "${NS_URL}/tables" -H "$AUTH_HEADER" 2>/dev/null \
+      | python3 -c "
+import sys, json
+try:
+    for ident in json.load(sys.stdin).get('identifiers', []):
+        print(ident['name'])
+except Exception:
+    pass
+" 2>/dev/null || echo "")
+
+    if [[ -z "$table_names" ]]; then
+      skip "No Iceberg tables in namespace demo"
+    fi
+    for tbl in $table_names; do
+      info "Dropping Iceberg table: demo.$tbl"
+      TABLE_URL="${NS_URL}/tables/${tbl}"
+      HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+        "${TABLE_URL}?purgeRequested=true" -H "$AUTH_HEADER" 2>/dev/null || echo "000")
+      case "$HTTP_CODE" in
+        2*|404) : ;;
+        *) HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+             "$TABLE_URL" -H "$AUTH_HEADER" 2>/dev/null || echo "000") ;;
+      esac
+      case "$HTTP_CODE" in
+        2*)  ok "Dropped table: demo.$tbl" ;;
+        404) skip "Table demo.$tbl not found" ;;
+        *)   fail "Table drop returned $HTTP_CODE for demo.$tbl — a stale entry will break the next run" ;;
+      esac
+    done
 
     # Drop namespace
     info "Dropping namespace: demo"

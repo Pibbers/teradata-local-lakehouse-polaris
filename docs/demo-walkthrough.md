@@ -7,9 +7,9 @@ This document explains each step of the end-to-end lakehouse demo, what it does,
 The demo shows two ways Teradata can access data stored in object storage:
 
 - **NOS (Native Object Store)** — Teradata reads raw Parquet files directly using a foreign table, and writes back using the `WRITE_NOS` table value function.
-- **OTF (Open Table Format)** — Teradata reads an Iceberg table registered in Apache Polaris (REST catalog) via a `DATALAKE` object, including metadata inspection and time travel.
+- **OTF (Open Table Format)** — Teradata reads an Iceberg table registered in Apache Polaris (REST catalog) via a `DATALAKE` object, including metadata inspection and time travel. It also **writes** Iceberg: it creates its own partitioned table, appends to the table PyIceberg created, and corrects data with `UPDATE`/`DELETE`. PyIceberg then reads the results back.
 
-Running `./run_demo.sh` executes all six stages in order. Each stage is described below.
+Running `./run_demo.sh` executes all seven stages in order. Each stage is described below.
 
 **Last verified:** full reset-and-run on 2026-12-09 against Teradata 20.00.31.105. Row counts below come from that run. Timestamps and snapshot IDs change on every run.
 
@@ -34,7 +34,7 @@ Before the first run, make sure the literal values in `sql/teradata/*.sql` (`HOS
 
 1. **Teradata:** drops the demo tables and foreign tables, the `lakehouse_iceberg` DATALAKE, the NOS auth objects in `lakehouse_demo`, **every** DATALAKE and authorization object in `TD_SERVER_DB`, and finally the `lakehouse_demo` database. Missing objects are skipped.
 2. **Silo:** removes **every** bucket, then recreates empty `raw` and `iceberg` buckets.
-3. **Polaris:** drops `demo.sales_events`, drops the `demo` namespace and recreates it. The table drop tries `purgeRequested=true` first. That fails once the buckets are gone, so it falls back to a plain drop, which removes the catalog entry.
+3. **Polaris:** drops **every** table in the `demo` namespace (`sales_events` and the Teradata-created `sales_daily_summary`), then drops the `demo` namespace and recreates it. Each table drop tries `purgeRequested=true` first. That fails once the buckets are gone, so it falls back to a plain drop, which removes the catalog entry.
 
 > Steps 1 and 2 are not scoped to this demo. They remove all DATALAKEs and auth objects in `TD_SERVER_DB`, and all Silo buckets.
 
@@ -107,7 +107,7 @@ The table is unpartitioned, format-version 2, with Snappy Parquet data files. It
 
 Manifests are written **uncompressed** (`write.avro.compression-codec = null`). PyIceberg's deflate codec leaves trailing bytes after each Avro block. Teradata's reader rejects them, and filtered queries then fail with `Error 4952 ... Error while decompressing AVRO data`.
 
-Because the table is recreated on every run, its snapshot timestamps change each time. See the time-travel note in Demo 06.
+Because the table is recreated on every run, its snapshot IDs and timestamps change each time. Demo 06 looks them up at run time.
 
 This table is accessed by Teradata through the `DATALAKE` object created in Demo 05.
 
@@ -267,8 +267,44 @@ Runs seven queries in sequence:
 3. **Load July-01 data into native table** — inserts the 10,000 Iceberg rows for 2024-07-01 into `sales_events_td`, which already holds 35,000 NOS rows. After this step, `sales_events_td` contains 45,000 rows. An explicit column list is required because `sales_events_td` was originally created from the NOS foreign table and includes virtual path columns (`Location`, `dir1`–`dir4`, `var5`) that do not exist in the Iceberg table.
 4. **Snapshot history** — queries `TD_SNAPSHOTS()` to list all available Iceberg snapshots. Expects 7 snapshots (one per batch written by `create_iceberg.py`).
 5. **Operation history** — queries `TD_HISTORY()` to show the table operation log.
-6. **Time travel** — queries the table `FOR SNAPSHOT AS OF TIMESTAMP` at a point between the 5th and 6th snapshots. Expects 25,000 rows (5 × 5,000). **The timestamp is hardcoded** and the table is rebuilt on every `run_demo.sh`. After each run, take the 5th and 6th `committed_at` values from query 4's output, put a timestamp between them in the script, and re-run 06. If the timestamp is earlier than the first snapshot, the query fails or returns nothing.
-7. **Cross-source comparison** — union of NOS and Iceberg row counts in a single result. Note that the NOS table (`/raw/`) covers both the original `sales_events/` files and the `sales_events_north_export/` write-back directory, so its count will be higher than the raw 35,000.
+6. **Cross-source comparison** — union of NOS and Iceberg row counts in a single result. Note that the NOS table (`/raw/`) covers both the original `sales_events/` files and the `sales_events_north_export/` write-back directory, so its count will be higher than the raw 35,000.
+7. **Time travel** — queries the table as of the 5th snapshot twice: `FOR SNAPSHOT AS OF '<snapshot-id>'` and `FOR SNAPSHOT AS OF TIMESTAMP '<5th commit time>'`. Both expect 25,000 rows (5 × 5,000). The table is rebuilt on every run, so the script doesn't hardcode either value. BTEQ `.EXPORT`s the two queries, generated from `TD_SNAPSHOTS()`, to `/tmp/bteq_06_time_travel.sql` inside the tpt container, then `.RUN`s that file. The output shows the generated queries with that run's snapshot ID and timestamp. This step must stay last in the file, because BTEQ returns to stdin, not to the calling file, after a nested `.RUN`.
+
+### Demo 07 — OTF Write-back
+
+**File:** `sql/teradata/07_otf_writeback.sql`
+
+The OTF counterpart of Demo 04. Teradata writes Iceberg tables through the same `lakehouse_iceberg` DATALAKE, and every write statement commits one Iceberg snapshot in Polaris. Requires TD 20.00.31.x with `JavaOTFFlags = 0` and `DisableMOTF = FALSE`. On 20.00.28.81 the `INSERT` hit an engine bug.
+
+1. **Teradata creates an Iceberg table.** It drops `lakehouse_iceberg.demo.sales_daily_summary` (`PURGE ALL`, which is required for OTF drops) and recreates it with `PARTITIONED BY (event_date)`. That becomes an Iceberg `identity(event_date)` partition, with one data folder per day in Silo.
+2. **It fills the table from the native table.** It runs an `INSERT ... SELECT` of daily totals by region and channel from `sales_events_td`. That table holds 2024-07-01 twice (once from NOS in 03 and once from OTF in 06), so the script keeps one row per `event_id`, preferring the NOS copy. The result is 35,000 events in **36 rows**.
+3. **It appends to the table PyIceberg created.** It adds a "late-arriving" 2024-07-02 10:00 slot to `demo.sales_events`: 5,000 rows derived from 2024-07-01 10:00, with `event_id` 35001–40000. This is two engines writing to one table, the exact scenario that used to fail. Before appending, it deletes any earlier 2024-07-02 rows, so the script can be re-run. `sales_events` now has **40,000 rows**.
+4. **It rolls the new day into the summary.** One `INSERT ... SELECT` reads Iceberg and writes Iceberg, adding 12 rows for **48** in total.
+5. **It corrects the data.** An `UPDATE` restates NORTH for 2024-06-29 (×0.90, `revision = 'RESTATED'`, 3 rows). A `DELETE` withdraws the APP channel for 2024-07-02 (4 rows), leaving **44 rows**. Teradata writes these copy-on-write: the snapshots show `overwrite` and contain no delete files.
+6. **It shows the history.** `TD_SNAPSHOTS()` and `TD_HISTORY()` show **4 snapshots**: insert, insert, update, delete.
+
+Teradata adds a `teradata.schema` table property recording VARCHAR sizes, and writes zstd-compressed Parquet. Re-running 07 on its own is safe: it rebuilds the summary and replaces the 2024-07-02 slot.
+
+Objects created: `demo.sales_daily_summary` (Iceberg table in Polaris, data under `s3://iceberg/warehouse/demo/sales_daily_summary/`)
+
+---
+
+## Stage 7 — Verify OTF Write-back with PyIceberg
+
+**File:** `scripts/verify_iceberg_writes.py`
+
+Reads both tables with PyIceberg, a second engine, to show that what Teradata wrote is plain, open Iceberg. It fails `run_demo.sh` on any mismatch.
+
+- `demo.sales_events`: 40,000 rows; per-day counts 15,000 / 10,000 / 10,000 / 5,000; the 2024-07-02 slot has `event_id` 35001–40000.
+- `demo.sales_daily_summary`: `identity(event_date)` partition spec, 4 snapshots, 44 rows, no APP rows on 2024-07-02, and 3 RESTATED rows. Every row's count and amount must match an independent aggregation of its source. The native rows are checked against the raw NOS Parquet in Silo; the 2024-07-02 rows are checked against `demo.sales_events`.
+
+```
+  ✓  row count 40,000 (expected 40,000)
+  ...
+  ✓  counts and amounts match an independent aggregation of the sources (0 mismatches)
+
+All checks passed: Teradata's Iceberg writes are readable by PyIceberg.
+```
 
 ---
 
@@ -285,18 +321,20 @@ Runs seven queries in sequence:
 | `TD_SERVER_DB.polaris_catalog_auth` | Authorization | Teradata |
 | `TD_SERVER_DB.minio_storage_auth` | Authorization | Teradata |
 | `lakehouse_iceberg` | DATALAKE | Teradata → Polaris + Silo `iceberg/` |
-| `demo.sales_events` | Iceberg table | Polaris catalog, data in Silo |
+| `demo.sales_events` | Iceberg table | Polaris catalog, data in Silo (2024-07-02 slot appended by Teradata) |
+| `demo.sales_daily_summary` | Iceberg table, created by Teradata | Polaris catalog, data in Silo |
 | `raw/sales_events/` | Parquet files | Silo (7 files, ~35,000 rows) |
 | `raw/sales_events_north_export/` | Parquet files | Silo (NOS write-back, NORTH region) |
 | `iceberg/warehouse/demo/sales_events/` | Iceberg data + metadata | Silo |
+| `iceberg/warehouse/demo/sales_daily_summary/` | Iceberg data (`event_date=` folders) + metadata | Silo |
 
 ---
 
 ## Known Limitations
 
-- **OTF write-back is not demonstrated.** `INSERT INTO lakehouse_iceberg.demo.sales_events` triggered a database engine bug on TD 20.00.28.81 and hasn't been retested on 20.00.31.105. NOS write-back (`WRITE_NOS`) works.
+- **OTF writes need TD 20.00.31.x.** On 20.00.28.81, `INSERT INTO lakehouse_iceberg.demo.sales_events` triggered a database engine bug. `MERGE` isn't supported on OTF tables.
+- **Re-running 06 after 07** shows 40,000 Iceberg rows instead of 35,000, because 07 appended 2024-07-02.
 - **Literal values in the SQL.** `HOST_IP` appears in `02_nos_foreign_table.sql`, `04_nos_writeback.sql` and `05_otf_setup.sql` (`CATALOG_LOCATION`, `IDP_LOCATION`, `STORAGE_ENDPOINT`). Silo credentials appear in `01`, `04` and `05`, and the Polaris service credentials in `05`. Update them whenever `.env` changes.
-- **Hardcoded time-travel timestamp** in Demo 06. Update it after every `create_iceberg.py` run (see query 6 above).
 - **Polaris catalog endpoint.** The catalog's external S3 endpoint is taken from `HOST_IP` when the catalog is created and never changes afterwards. Teradata doesn't depend on it, because the DATALAKE sets `STORAGE_ENDPOINT` itself. `create_iceberg.py`, however, uses the vended endpoint. After a `HOST_IP` change, recreate the catalog (e.g. `docker compose down -v`).
 
 See [known-issues.md](known-issues.md) for details.

@@ -1,6 +1,6 @@
 # Known Issues
 
-Status as of **2026-12-09**. A full `./reset_demo.sh && ./run_demo.sh` pass completed end to end (NOS 00–04 and OTF 05–06) against Teradata 20.00.31.105 on a WSL2 Docker host.
+Status as of **2026-12-09**. A full `./reset_demo.sh && ./run_demo.sh` pass completed end to end (NOS 00–04, OTF read 05–06, OTF write 07 and the PyIceberg check) against Teradata 20.00.31.105 on a WSL2 Docker host. The run was unattended (#8 fixed).
 
 | # | Issue | Status |
 |---|---|---|
@@ -9,10 +9,12 @@ Status as of **2026-12-09**. A full `./reset_demo.sh && ./run_demo.sh` pass comp
 | 3a | Service principal credentials drift from `.env` | **Resolved** (`polaris-setup` pins them) |
 | 3b | Polaris catalog storage endpoint can't be changed after creation | **Open** |
 | 4 | `05_otf_setup.sql` claimed Polaris + local S3 is unsupported | **Resolved** (`STORAGE_ENDPOINT` added) |
-| 5 | `reset_demo.sh` reported "database not found" when it still existed | **Not reproduced** |
-| 6 | OTF write-back engine bug | **Open** (not retested on 20.00.31.105) |
+| 5 | `reset_demo.sh` reported "database not found" when it still existed | **Resolved** (misleading grep fixed; see note) |
+| 6 | OTF write-back engine bug | **Resolved** (doesn't occur on 20.00.31.105; Demo 07 added) |
 | 7 | PyIceberg deflate manifests break Teradata's OTF reader | **Resolved** (uncompressed manifests) |
-| 8 | Hardcoded time-travel timestamp goes stale on every run | **Open** (manual step after each run) |
+| 8 | Hardcoded time-travel timestamp goes stale on every run | **Resolved** (06 generates the queries from `TD_SNAPSHOTS()`) |
+| 9 | NOS and Iceberg copies of `event_id` 5001 differ | **Open** (cause unknown, harmless) |
+| 10 | `reset_demo.sh` leaves auth objects in `TD_SERVER_DB` | **Open** (harmless: 05 uses `REPLACE AUTHORIZATION`) |
 
 ---
 
@@ -30,25 +32,15 @@ Status as of **2026-12-09**. A full `./reset_demo.sh && ./run_demo.sh` pass comp
 
 **Suggested fix (not implemented):** have `polaris-setup` GET the existing catalog, compare `storageConfigInfo.endpoint` with the computed external endpoint, and if they differ, recreate the catalog with a clear warning.
 
-### 6. OTF write-back engine bug
+### 9. NOS and Iceberg copies of `event_id` 5001 differ
 
-`INSERT INTO lakehouse_iceberg.demo.sales_events` triggered a database engine bug on TD 20.00.28.81, so the demo uses NOS `WRITE_NOS` for write-back instead. It hasn't been retested on 20.00.31.105. It's also unknown whether the bug is version-specific or tracked upstream.
+`generate_data.py` (NOS) and `create_iceberg.py` (Iceberg) use the same generator and seed, and 34,999 of 35,000 rows match. `event_id` 5001 (the first row of the 2024-06-29 12:00 slot) doesn't. NOS has `12:13:57 / customer 1291 / product 119 / 178.78`, which matches a replay of the generator. Iceberg has `12:10:45 / customer 3785 / product 46 / 478.99`, and has had it since PyIceberg's first write of that slot. It reproduces on every build. The next row (5002) matches again, so it isn't a shifted random sequence. Not root-caused.
 
-### 8. Hardcoded time-travel timestamp
+**Impact:** cross-source comparisons by value differ by one row. `07_otf_writeback.sql` prefers the NOS copy when it de-duplicates `sales_events_td`, and `verify_iceberg_writes.py` checks the native summary rows against the raw NOS Parquet, so neither depends on this.
 
-`06_otf_read_validation.sql` query 6 uses `FOR SNAPSHOT AS OF TIMESTAMP '<literal>'`. `create_iceberg.py` drops and recreates the table on every `run_demo.sh`, so the snapshot times change every run. The literal has to be updated by hand to fall between the 5th and 6th `committed_at` values from `TD_SNAPSHOTS()`.
+### 10. `reset_demo.sh` leaves auth objects in `TD_SERVER_DB`
 
-The literal is currently `2026-12-09 12:10:38.33`, between the 5th (12:10:38.247 UTC) and 6th (12:10:38.419 UTC) snapshots of the table built on 2026-12-09. It was verified on TD 20.00.31.105 to return 25,000 rows. Teradata interprets the literal as UTC here.
-
----
-
-## Not reproduced
-
-### 5. `reset_demo.sh` reported "database not found" when it still existed
-
-On 2026-08-19, `reset_demo.sh` printed `DROP DATABASE lakehouse_demo — not found, skipping`. The next `00_setup_database.sql` then failed with `Failure 5612 ... already exists`. A leftover `sales_events_view`, which isn't in `reset_demo.sh`'s drop list, was present in `lakehouse_demo` at the time.
-
-Teradata's `DROP DATABASE` only works on an empty database, so any object the script doesn't know about blocks the drop. Its output check (`grep "not found|3807|5495"`) is broad enough to misreport the failure. Not root-caused. The 2026-12-09 full run didn't hit it (step 00 succeeded after the reset). If it recurs, drop the extra objects by hand, or run `DELETE DATABASE lakehouse_demo;` before the drop.
+The loops that drop "every DATALAKE / auth object in `TD_SERVER_DB`" parse BTEQ output with `awk '/^[[:space:]]+[A-Za-z]/ ...'`. BTEQ prints those result rows without leading whitespace, so the loops find nothing. On 2026-12-09, `polaris_catalog_auth`, `minio_storage_auth` and an old `hms_catalog_auth` survived a reset. The `lakehouse_iceberg` DATALAKE itself is dropped explicitly, so it isn't affected. This is harmless for the demo, because `05_otf_setup.sql` uses `REPLACE AUTHORIZATION`.
 
 ---
 
@@ -95,6 +87,36 @@ The script's header used to say local MinIO/S3-compatible storage wasn't support
 
 Without those options, `HELP DATALAKE` works because it only touches the catalog, but data-file reads fail with `Error 6321 OTF Error: null (Service: S3, Status Code: 403 ...)`. The AWS-style request ID shows that Teradata sent the request to real AWS S3 and ignored the `s3.endpoint` Polaris vends. Fixed in commit `f910f70`.
 
+### 5. `reset_demo.sh` reported "database not found" when it still existed
+
+On 2026-08-19, `reset_demo.sh` printed `DROP DATABASE lakehouse_demo — not found, skipping`. The next `00_setup_database.sql` then failed with `Failure 5612 ... already exists`. A leftover `sales_events_view`, which isn't in `reset_demo.sh`'s drop list, was present in `lakehouse_demo` at the time.
+
+Teradata's `DROP DATABASE` only works on an empty database, so any object the script doesn't know about blocks the drop. Its output check (`grep "not found|3807|5495"`) is broad enough to misreport the failure. Not root-caused. The 2026-12-09 full run didn't hit it (step 00 succeeded after the reset). If it recurs, drop the extra objects by hand, or run `DELETE DATABASE lakehouse_demo;` before the drop.
+
+**Root cause (2026-12-09):** `drop_td` decided "not found" with `grep -qi "...|3807|5495"`. BTEQ echoes the `.SET ERRORLEVEL 3807 SEVERITY 0` commands that `drop_td` sends, so **every** drop matched and was reported as "not found, skipping", whether it succeeded or not. A real failure, such as a `DROP DATABASE` blocked by an unknown object, was hidden the same way. The "unexpected error" check had the same flaw with a bare `Error` pattern. **Fix:** both checks now match only BTEQ's `*** Failure|Error <code>` lines (3802/3807/5495 or "does not exist" count as not found). Tested against a missing table (skip), an existing table (ok) and bad SQL (error). The underlying risk remains: any object the script doesn't know about will block `DROP DATABASE lakehouse_demo`. With the fix, that now shows as an error instead of a skip.
+
+### 6. OTF write-back engine bug
+
+On TD 20.00.28.81, `INSERT INTO lakehouse_iceberg.demo.sales_events` triggered a database engine bug, so the demo used NOS `WRITE_NOS` for write-back instead. It's unknown whether the bug was tracked upstream.
+
+**Retested 2026-12-09 on 20.00.31.105: doesn't occur.** These all worked, against both a Teradata-created table and the PyIceberg-created `sales_events`:
+- `CREATE TABLE` (including `PARTITIONED BY` / `PARTITION BY`, which become Iceberg `identity` partitions)
+- `CREATE TABLE ... AS (...) WITH DATA`
+- `INSERT ... VALUES` and `INSERT ... SELECT`
+- `UPDATE` and `DELETE`
+
+PyIceberg read every result correctly. `07_otf_writeback.sql` and `scripts/verify_iceberg_writes.py` now demonstrate it.
+
+Things learned along the way:
+- `DROP TABLE` on an OTF table needs `PURGE ALL` or `NO PURGE` (otherwise Failure 4893). Dropping a missing table raises 7825 (`TD_OTFDB.ICEBERG_EXPORT ... Table does not exist`).
+- `UPDATE` and `DELETE` are copy-on-write: Teradata rewrites the affected data files and creates no delete files.
+- A `DELETE` that matches no rows commits no snapshot.
+- Teradata writes zstd Parquet and adds a `teradata.schema` table property recording VARCHAR sizes (`VARCHAR(20)` is stored as size 40).
+- CTAS warns 5962 (Latin is converted to Unicode) and widens `SUM(DECIMAL(10,2))` to `decimal(15,2)`.
+- `FOR SNAPSHOT AS OF '<id>'` needs the ID quoted (otherwise 3707).
+- `SHOW TABLE` with a 3-part name is a syntax error (3706).
+- `HELP DATALAKE dl.db` isn't supported ("Database should be TD_SERVER_DB").
+
 ### 7. PyIceberg deflate manifests break Teradata's OTF reader
 
 **Symptom:** in `06_otf_read_validation.sql`, `COUNT(*)` worked but the filtered aggregate failed with `Error 4952 Native Object Store internal error: Exception while building manifest file descriptors: Error while decompressing AVRO data`.
@@ -102,3 +124,14 @@ Without those options, `HELP DATALAKE` works because it only touches the catalog
 **Cause:** a PyIceberg 0.11.1 bug. `pyiceberg/avro/codecs/deflate.py` builds raw deflate as `zlib.compress(data)[2:-1]`. That strips only 1 of zlib's 4 Adler-32 trailer bytes, leaving 3 bytes of garbage after every Avro block. Python and Java inflaters ignore trailing bytes; Teradata's reader doesn't.
 
 **Fix:** `create_iceberg.py` sets `write.avro.compression-codec = null`, so manifests are written uncompressed (commit `f910f70`). Revisit this if a later PyIceberg release fixes the codec.
+
+### 8. Hardcoded time-travel timestamp
+
+`06_otf_read_validation.sql` used `FOR SNAPSHOT AS OF TIMESTAMP '<literal>'`. `create_iceberg.py` drops and recreates the table on every `run_demo.sh`, so the snapshot times changed every run, and the literal had to be updated by hand. On a fresh build the stale literal predated every snapshot, so 06 failed with `Failure 6302 ... Cannot find snapshot at or before ...` and `run_demo.sh` stopped before 07.
+
+**Fix (2026-12-09):** 06 now generates its time-travel queries at run time. BTEQ `.EXPORT REPORT`s two `SELECT`s built from `TD_SNAPSHOTS()` (5th row by `timestampMSecs`) to `/tmp/bteq_06_time_travel.sql` in the tpt container, then `.RUN`s that file. One query uses the snapshot ID, the other the commit timestamp. Verified with an unattended `./reset_demo.sh && ./run_demo.sh`: both return 25,000. BTEQ details that matter:
+- The ID must be a quoted string literal (`AS OF '<id>'`); a bare integer fails with 3707.
+- `timestampMSecs` is epoch milliseconds in UTC. `TO_TIMESTAMP(ms / 1000)` gives the seconds, and the remainder is appended as `.mmm`.
+- `.SET FORMAT OFF` and `.SET TITLEDASHES OFF` with `(TITLE '')` keep page headers and titles out of the exported file.
+- `.EXPORT` **appends** to an existing file, so the script runs `.OS rm -f` on it first.
+- After a nested `.RUN` reaches EOF, BTEQ returns to **stdin**, not the calling file. The time-travel step must therefore stay last in 06.

@@ -10,6 +10,7 @@
 #   4. Generate raw Parquet files → Silo (NOS path)
 #   5. Create Iceberg table in Apache Polaris (OTF path)
 #   6. Run all Teradata SQL scripts via BTEQ in TPT container
+#   7. Verify Teradata's Iceberg writes from PyIceberg
 #
 # Prerequisites:
 #   pip install -r requirements.txt
@@ -77,7 +78,7 @@ run_bteq() {
 
 # ── 1. Docker services ────────────────────────────────────────
 hr
-echo -e "${BOLD}1/6  Docker service health${RESET}"
+echo -e "${BOLD}1/7  Docker service health${RESET}"
 
 docker compose ps --format "table {{.Service}}\t{{.Status}}" 2>/dev/null \
   || fail "docker compose not available — run 'docker compose up -d' first"
@@ -106,7 +107,7 @@ fi
 
 # ── 2. Connectivity checks ────────────────────────────────────
 hr
-echo -e "${BOLD}2/6  Connectivity checks${RESET}"
+echo -e "${BOLD}2/7  Connectivity checks${RESET}"
 
 ## These checks run on the Docker host itself, so they use localhost rather
 ## than HOST_IP — HOST_IP is the address remote systems (Teradata) use to
@@ -131,7 +132,7 @@ nc -zw3 "$TD_HOST" 1025 2>/dev/null \
 
 # ── 3. Start TPT container ────────────────────────────────────
 hr
-echo -e "${BOLD}3/6  TPT container${RESET}"
+echo -e "${BOLD}3/7  TPT container${RESET}"
 
 tpt_status=$(docker compose ps tpt --format "{{.Status}}" 2>/dev/null || echo "missing")
 if echo "$tpt_status" | grep -qi "running\|up"; then
@@ -145,7 +146,7 @@ fi
 
 # ── 4. Generate raw Parquet data ──────────────────────────────
 hr
-echo -e "${BOLD}4/6  Generate raw sample data → Silo (NOS path)${RESET}"
+echo -e "${BOLD}4/7  Generate raw sample data → Silo (NOS path)${RESET}"
 
 python3 scripts/generate_data.py \
   || fail "generate_data.py failed"
@@ -154,7 +155,7 @@ ok "7 Parquet files uploaded to s3://raw/sales_events/"
 
 # ── 5. Create Iceberg table in Apache Polaris ─────────────────
 hr
-echo -e "${BOLD}5/6  Create Iceberg table in Apache Polaris (OTF path)${RESET}"
+echo -e "${BOLD}5/7  Create Iceberg table in Apache Polaris (OTF path)${RESET}"
 
 python3 scripts/create_iceberg.py \
   || fail "create_iceberg.py failed"
@@ -163,7 +164,7 @@ ok "Iceberg table demo.sales_events created in Polaris"
 
 # ── 6. Teradata SQL via BTEQ in TPT container ─────────────────
 hr
-echo -e "${BOLD}6/6  Teradata SQL scripts via BTEQ${RESET}"
+echo -e "${BOLD}6/7  Teradata SQL scripts via BTEQ${RESET}"
 
 run_bteq "00 — create lakehouse_demo database"    sql/teradata/00_setup_database.sql
 run_bteq "01 — NOS authorization (Silo)"          sql/teradata/01_nos_authorization.sql
@@ -172,6 +173,16 @@ run_bteq "03 — NOS read + load to native table"    sql/teradata/03_nos_read_va
 run_bteq "04 — NOS write-back to object store"     sql/teradata/04_nos_writeback.sql
 run_bteq "05 — OTF DATALAKE setup (Polaris)"       sql/teradata/05_otf_setup.sql
 run_bteq "06 — OTF read + time travel validation"  sql/teradata/06_otf_read_validation.sql
+run_bteq "07 — OTF write-back (Teradata → Iceberg)" sql/teradata/07_otf_writeback.sql
+
+# ── 7. Verify Teradata's Iceberg writes from a second engine ──
+hr
+echo -e "${BOLD}7/7  Verify OTF write-back with PyIceberg${RESET}"
+
+python3 scripts/verify_iceberg_writes.py \
+  || fail "verify_iceberg_writes.py failed — Teradata's Iceberg writes don't match"
+
+ok "PyIceberg reads Teradata-written Iceberg tables"
 
 # ── Done ──────────────────────────────────────────────────────
 hr
@@ -179,16 +190,18 @@ echo -e "${BOLD}Demo complete.${RESET}\n"
 echo "Silo Console     : http://$HOST_IP:$MINIO_CONSOLE_PORT"
 echo "  raw/sales_events/2024/...                  (NOS — 7 Parquet files)"
 echo "  raw/sales_events_north_export/             (NOS write-back)"
-echo "  iceberg/warehouse/demo/sales_events/       (Iceberg table)"
+echo "  iceberg/warehouse/demo/sales_events/       (Iceberg table; 2024-07-02 appended by Teradata)"
+echo "  iceberg/warehouse/demo/sales_daily_summary/ (Iceberg table created by Teradata)"
 echo ""
 echo "Polaris REST API : http://$HOST_IP:$POLARIS_PORT/api/catalog"
 echo "  Catalog   : ${POLARIS_CATALOG_NAME:-lakehouse_catalog}"
 echo "  Namespace : demo"
-echo "  Table     : demo.sales_events"
+echo "  Tables    : demo.sales_events, demo.sales_daily_summary"
 echo ""
 echo "Teradata objects created in: $TD_HOST"
 echo "  lakehouse_demo.sales_events_nos            (NOS foreign table)"
 echo "  lakehouse_demo.sales_events_td             (native table loaded from NOS + OTF)"
 echo "  lakehouse_iceberg.demo.sales_events        (OTF DATALAKE — 3-part ref)"
+echo "  lakehouse_iceberg.demo.sales_daily_summary (OTF table written by Teradata)"
 echo ""
 echo "To reset and re-run: ./reset_demo.sh"
