@@ -10,10 +10,29 @@ This guide describes how to configure [**Teradata Express (TDExpress v20)**](htt
 
 ## Prerequisites
 
-* TDExpress v20 running (VMware-based) — tested on Teradata v20.00.28.81
+* TDExpress v20 running (VMware-based). The flag set below was validated on 20.00.28.81, and the demo was last run end to end on 20.00.31.105.
 * Root or sudo access to the node
 * Network connectivity to object storage (e.g., Silo or S3)
 * DNS working (or manually configured — see [DNS section](#configure-dns-if-required))
+
+## Check first: is this node already configured?
+
+`scripts/validate-otf-setup.sh` runs the three checks that decide whether this guide is needed. Run it **on the TDExpress node, as root**, because it needs `dbscontrol` and `bteq` locally:
+
+```bash
+scp scripts/validate-otf-setup.sh root@<tdexpress-node>:/tmp/
+ssh root@<tdexpress-node> /tmp/validate-otf-setup.sh
+# override defaults if needed:
+#   DBC_USER=dbc DBC_PASS=dbc TD_HOST=dbccop1 /tmp/validate-otf-setup.sh
+```
+
+| Check | Pass condition |
+|---|---|
+| Columnar licensed | `ColumnarPurchased` (flag 245) = TRUE |
+| OTF functions installed | 9 functions in `TD_OTFDB` (Step 1, `install.sh`) |
+| OTF feature flags | `JavaOTFFlags` (732) = 0 and `DisableMOTF` (282) = FALSE |
+
+Exit code `0` means ready, so you can skip this guide. `1` means apply this guide, at least the failed items. `2` means a check couldn't run (wrong `DBC_PASS`, or not run on the node). The script doesn't check the NOS flags (101, 134) or the optimizer block, so confirm those separately when using Silo/S3.
 
 ---
 
@@ -353,13 +372,16 @@ Look for: `TD_OTF_USER logon failed` (credentials wrong), `object already exists
 
 | Symptom | Root Cause | Fix |
 |---------|-----------|-----|
-| Error 6301 on `SELECT FROM datalake.db.tbl` while HELP/TD_SNAPSHOTS work | OTF Java engine disabled or functions not installed | Verify 9 functions in TD_OTFDB (Diagnostic 1); check `IcebergEnabled`/`DeltaLakeEnabled` flags (Diagnostic 2); cycle JVM (Diagnostic 3) |
+| Error 6301 on `SELECT FROM datalake.db.tbl` while HELP/TD_SNAPSHOTS work | OTF Java engine disabled or functions not installed | Verify 9 functions in TD_OTFDB (Diagnostic 1); check flags 732/282; cycle JVM (Diagnostic 2) |
 | Cannot create partitioned NOS/Iceberg table | Columnar disabled | Enable flag 245 |
 | S3 access fails with TLS error | HTTPS not disabled | Set flag 101 = TRUE |
 | Silo returns 403/404 | Path-style not enabled | Set flag 134 = TRUE |
 | Iceberg INSERT/UPDATE/DELETE rejected | MOTF disabled | Set flag 282 = FALSE |
 | DATALAKE queries fail at engine level | JavaOTFFlags / NativeOTFFlags not set | Set flags 732 and 733 (see cnsrun script) |
 | `[Error 5589] TD_ICEBERG_READ does not exist` | OTF install incomplete | Re-run `install.sh`; check install.log |
-| Error 7583 — JVM unresponsive | OTF JVM hung | Use SQLJ.ServerControl cycle (Diagnostic 3) |
+| Error 7583 — JVM unresponsive | OTF JVM hung | Use SQLJ.ServerControl cycle (Diagnostic 2) |
 | `install.sh` fails with TD_OTF_USER logon error | B/G upgrade or re-run with stale credentials | Check install.log; ensure `dbc` password is correct and TD is reachable from node |
 | Poor NOS/OTF query performance | Optimizer flags missing | Apply full optimizer block |
+| `Error 7825 ... Connect to http://<host>:8181 failed: Connection timed out` on `CREATE DATALAKE` | Teradata can't reach the Polaris REST endpoint | Network/firewall between Teradata and the Docker host (see the README's WSL2 section) |
+| `Error 6321 OTF Error ... Service: S3, Status Code: 403` on SELECT, while `HELP DATALAKE` works | DATALAKE has no `STORAGE_ENDPOINT`, so Teradata sends reads to real AWS S3 | Add `STORAGE_ENDPOINT`, `S3_PATH_STYLE_ACCESS('true')`, `S3_SSL_ENABLED('false')` to `CREATE DATALAKE` |
+| `Error 4952 ... Error while decompressing AVRO data` on filtered OTF queries | Iceberg manifests written with PyIceberg's (buggy) deflate codec | Write manifests uncompressed (`write.avro.compression-codec=null`) and rebuild the table |

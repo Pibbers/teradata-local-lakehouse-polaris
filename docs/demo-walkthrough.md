@@ -11,26 +11,38 @@ The demo shows two ways Teradata can access data stored in object storage:
 
 Running `./run_demo.sh` executes all six stages in order. Each stage is described below.
 
+**Last verified:** full reset-and-run on 2026-12-09 against Teradata 20.00.31.105. Row counts below come from that run. Timestamps and snapshot IDs change on every run.
+
 ---
 
 ## Running the Demo
 
 ```bash
-# Ensure Docker services are up
+# Ensure Docker services are up (also runs the polaris-setup bootstrap)
 docker compose up -d
 
 # Run the full demo
 ./run_demo.sh
 
-# Reset all Teradata objects and Silo data to re-run cleanly
+# Reset all Teradata objects, Silo data and the Polaris demo namespace
 ./reset_demo.sh
 ```
+
+Before the first run, make sure the literal values in `sql/teradata/*.sql` (`HOST_IP`, Silo and Polaris credentials) match `.env`. See the README's Quick Start step 2.
+
+### What `reset_demo.sh` does
+
+1. **Teradata:** drops the demo tables and foreign tables, the `lakehouse_iceberg` DATALAKE, the NOS auth objects in `lakehouse_demo`, **every** DATALAKE and authorization object in `TD_SERVER_DB`, and finally the `lakehouse_demo` database. Missing objects are skipped.
+2. **Silo:** removes **every** bucket, then recreates empty `raw` and `iceberg` buckets.
+3. **Polaris:** drops `demo.sales_events`, drops the `demo` namespace and recreates it. The table drop tries `purgeRequested=true` first. That fails once the buckets are gone, so it falls back to a plain drop, which removes the catalog entry.
+
+> Steps 1 and 2 are not scoped to this demo. They remove all DATALAKEs and auth objects in `TD_SERVER_DB`, and all Silo buckets.
 
 ---
 
 ## Stage 1 — Docker Service Health
 
-`run_demo.sh` checks that `silo` and `polaris` containers are healthy before proceeding, and that `polaris-setup` has completed. If they aren't running, start them with:
+`run_demo.sh` checks that the `silo` and `polaris` containers are healthy and that `polaris-setup` has exited successfully. If `polaris-setup` hasn't run yet, the script runs it. If the containers aren't running, start them with:
 
 ```bash
 docker compose up -d silo polaris
@@ -41,15 +53,22 @@ docker compose run --rm polaris-setup
 
 ## Stage 2 — Connectivity Checks
 
-The script verifies network reachability for all three systems the demo depends on:
+The script runs on the Docker host and checks what the host itself can reach:
 
-| Endpoint | Port | Purpose |
-|---|---|---|
-| `HOST_IP` | 9000 | Silo API (NOS and OTF storage) |
-| `HOST_IP` | 8181 | Polaris REST catalog (OTF catalog) |
-| `TD_HOST` | 1025 | Teradata database |
+| Check | Purpose |
+|---|---|
+| `localhost:9000` (TCP + `/minio/health/live`) | Silo S3 API |
+| `localhost:8182/q/health` reports `UP` | Polaris |
+| `TD_HOST:1025` (TCP) | Teradata database |
 
-If any check fails, verify the relevant `.env` variable (`HOST_IP`, `TD_HOST`) and that firewall rules allow connections from the Teradata system to your Docker host.
+The checks use `localhost` rather than `HOST_IP` on purpose: `HOST_IP` is the address *Teradata* uses to reach the host.
+
+These checks do **not** prove that Teradata can reach `HOST_IP:9000` and `HOST_IP:8181`, and both NOS and OTF depend on that path. If it's blocked, step 02 hangs or step 05 fails with `Error 7825 ... Connection timed out`. To check it, run this from the Teradata node:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://<HOST_IP>:9000/minio/health/live    # 200
+curl -s -o /dev/null -w "%{http_code}\n" http://<HOST_IP>:8181/api/catalog/v1/config  # 401 (reachable)
+```
 
 ---
 
@@ -78,11 +97,17 @@ The `PATHPATTERN` on the NOS foreign table maps these folder levels to virtual c
 
 ---
 
-## Stage 5 — Create Iceberg Table in Hive Metastore (OTF path)
+## Stage 5 — Create Iceberg Table in Apache Polaris (OTF path)
 
 **Script:** `scripts/create_iceberg.py`
 
-Creates an Iceberg table `demo.sales_events` in Apache Polaris and writes data files to the Iceberg warehouse in Silo at `s3://iceberg/warehouse/demo/sales_events/`. The table contains 7 snapshots (one per append batch), covering the same 3 days / ~35,000 rows as the NOS Parquet files (Demo 04).
+Connects to Polaris as the service principal (`POLARIS_SERVICE_CLIENT_ID`/`SECRET`). It creates the `demo` namespace if needed, then drops and recreates the Iceberg table `demo.sales_events`. Data files go to Silo at `s3://iceberg/warehouse/demo/sales_events/`.
+
+The table is unpartitioned, format-version 2, with Snappy Parquet data files. It gets 7 appends of 5,000 rows each, so it has **7 snapshots** and **35,000 rows**, covering the same 3 days as the NOS Parquet files from Stage 4.
+
+Manifests are written **uncompressed** (`write.avro.compression-codec = null`). PyIceberg's deflate codec leaves trailing bytes after each Avro block. Teradata's reader rejects them, and filtered queries then fail with `Error 4952 ... Error while decompressing AVRO data`.
+
+Because the table is recreated on every run, its snapshot timestamps change each time. See the time-travel note in Demo 06.
 
 This table is accessed by Teradata through the `DATALAKE` object created in Demo 05.
 
@@ -96,7 +121,7 @@ All SQL scripts run inside the `tpt` container via BTEQ, connected to the extern
 
 **File:** `sql/teradata/00_setup_database.sql`
 
-Creates the `lakehouse_demo` database with 10 GB of permanent space. All NOS objects are stored here.
+Creates the `lakehouse_demo` database (from `dbc`) with 10 GB of permanent space. The NOS objects and the native table are created here.
 
 ```
 Object created: lakehouse_demo (database)
@@ -110,7 +135,7 @@ Object created: lakehouse_demo (database)
 
 Creates a `DEFINER TRUSTED` authorization object (`minio_nos_auth`) in `lakehouse_demo` that holds the Silo credentials used by `CREATE FOREIGN TABLE` to authenticate NOS reads.
 
-> **Note:** The Teradata version in use (TD 20.00.28.81) does not support `WITH OVERRIDE LOCATION ENDPOINT`, so the Silo host and port are embedded directly in the `LOCATION` path in Demo 02.
+> **Note:** Teradata 20.x (tested on 20.00.28.81 and 20.00.31.105) doesn't support `WITH OVERRIDE LOCATION ENDPOINT`, so the Silo host and port are embedded directly in the `LOCATION` path (`/s3/<HOST_IP>:9000/raw/`) in Demos 02 and 04.
 
 ```
 Object created: lakehouse_demo.minio_nos_auth
@@ -189,14 +214,28 @@ Silo path:      raw/sales_events_north_export/
 
 Creates a `DATALAKE` object that connects Teradata to the Apache Polaris REST catalog and the Iceberg data in Silo. This is the OTF equivalent of the NOS foreign table — a single object that provides access to any Iceberg table registered in the catalog.
 
-Two authorization objects are required, and they **must** be created in `TD_SERVER_DB` (not in `lakehouse_demo`):
+Two authorization objects are required, and they **must** be created in `TD_SERVER_DB` (not in `lakehouse_demo`). `EXTERNAL SECURITY DEFINER TRUSTED` on a DATALAKE resolves auth objects from `TD_SERVER_DB`:
 
 | Auth object | Purpose |
 |---|---|
-| `polaris_catalog_auth` | Polaris OAuth2 service principal (`POLARIS_SERVICE_CLIENT_ID`/`SECRET` from `.env`) |
-| `minio_storage_auth` | Silo storage access for reading Iceberg data files |
+| `polaris_catalog_auth` | Polaris OAuth2 service principal: `USER` = `POLARIS_SERVICE_CLIENT_ID`, `PASSWORD` = `POLARIS_SERVICE_CLIENT_SECRET` |
+| `minio_storage_auth` | Silo credentials for reading Iceberg data files |
 
-> **Note:** Polaris does not reliably honor a pre-defined `clientId`/`clientSecret` when `polaris-setup` creates the service principal — it may generate its own instead. If so, `polaris-setup`'s final output prints the actual issued credentials; update `POLARIS_SERVICE_CLIENT_ID`/`SECRET` in `.env` and the literal `USER`/`PASSWORD` in this script to match.
+`polaris-setup` pins the service principal's credentials to the `.env` values on every run, so these literals only need to match `.env`.
+
+The `DATALAKE` options that matter:
+
+| Option | Value | Why |
+|---|---|---|
+| `CATALOG_TYPE` / `REST_CATALOG_TYPE` | `rest` / `polaris` | Iceberg REST catalog, Polaris flavour |
+| `CATALOG_LOCATION` | `http://<HOST_IP>:8181/api/catalog/` | Polaris REST API as reachable from Teradata |
+| `CATALOG_NAME` | `lakehouse_catalog` | Must match `POLARIS_CATALOG_NAME` |
+| `CATALOG_HEADERS` | `{"Polaris-Realm":"default-realm"}` | Polaris realm |
+| `IDP_TYPE` / `IDP_LOCATION` / `IDP_TOKEN_SCOPE` | `custom` / `…/api/catalog/v1/oauth/tokens` / `PRINCIPAL_ROLE:ALL` | OAuth2 client-credentials against Polaris |
+| `STORAGE_LOCATION` | `s3://iceberg/warehouse/` | Warehouse root |
+| `STORAGE_ENDPOINT` | `http://<HOST_IP>:9000` | **Required.** Teradata ignores the `s3.endpoint` Polaris vends. Without this, data-file reads go to real AWS S3 and fail with `Error 6321 ... S3, Status Code: 403` (the metadata-only `HELP DATALAKE` still works). |
+| `S3_PATH_STYLE_ACCESS` / `S3_SSL_ENABLED` | `true` / `false` | Silo uses path-style URLs over plain HTTP |
+| `STORAGE_REGION` | `us-east-1` | Any value. The AWS SDK requires one. |
 
 After setup, the Iceberg table is referenced using a three-part name:
 
@@ -223,12 +262,12 @@ Validates OTF access and demonstrates Iceberg-specific features not available wi
 
 Runs seven queries in sequence:
 
-1. **Row count** — counts all rows in the Iceberg table via OTF. Expects ~35,000 rows (all 3 days, same as NOS).
-2. **Filtered aggregate** — queries by `event_date` range. Unlike NOS partition pruning (which uses folder names), Iceberg uses manifest files and column statistics for efficient predicate pushdown.
-3. **Load July-01 data into native table** — inserts the Iceberg rows into `sales_events_td` (which already holds ~35,000 NOS rows). After this step, `sales_events_td` contains ~45,000 rows. An explicit column list is required because `sales_events_td` was originally created from the NOS foreign table and includes virtual path columns (`Location`, `dir1`–`dir4`, `var5`) that do not exist in the Iceberg table.
+1. **Row count** — counts all rows in the Iceberg table via OTF. Expects 35,000 rows (all 3 days, same as NOS).
+2. **Filtered aggregate** — revenue by region for 2024-06-29 to 2024-06-30. NOS pruning uses folder names. Iceberg uses manifest files and column statistics for predicate pushdown. This is the first query that reads manifests in detail, so it's where the Avro-codec problem (Stage 5) would show up.
+3. **Load July-01 data into native table** — inserts the 10,000 Iceberg rows for 2024-07-01 into `sales_events_td`, which already holds 35,000 NOS rows. After this step, `sales_events_td` contains 45,000 rows. An explicit column list is required because `sales_events_td` was originally created from the NOS foreign table and includes virtual path columns (`Location`, `dir1`–`dir4`, `var5`) that do not exist in the Iceberg table.
 4. **Snapshot history** — queries `TD_SNAPSHOTS()` to list all available Iceberg snapshots. Expects 7 snapshots (one per batch written by `create_iceberg.py`).
 5. **Operation history** — queries `TD_HISTORY()` to show the table operation log.
-6. **Time travel** — queries the table `FOR SNAPSHOT AS OF TIMESTAMP` targeting the point in time after the 5th snapshot. Expects 25,000 rows (5 × 5,000 rows per batch).
+6. **Time travel** — queries the table `FOR SNAPSHOT AS OF TIMESTAMP` at a point between the 5th and 6th snapshots. Expects 25,000 rows (5 × 5,000). **The timestamp is hardcoded** and the table is rebuilt on every `run_demo.sh`. After each run, take the 5th and 6th `committed_at` values from query 4's output, put a timestamp between them in the script, and re-run 06. If the timestamp is earlier than the first snapshot, the query fails or returns nothing.
 7. **Cross-source comparison** — union of NOS and Iceberg row counts in a single result. Note that the NOS table (`/raw/`) covers both the original `sales_events/` files and the `sales_events_north_export/` write-back directory, so its count will be higher than the raw 35,000.
 
 ---
@@ -255,6 +294,9 @@ Runs seven queries in sequence:
 
 ## Known Limitations
 
-- **OTF write-back is not supported** in this environment (TD 20.00.28.81). Writing from Teradata into an Iceberg table via `INSERT INTO lakehouse_iceberg.demo.sales_events` triggers a database engine bug. NOS write-back (`WRITE_NOS`) works correctly.
-- The Silo host and port are hardcoded in `sql/teradata/02_nos_foreign_table.sql`, `04_nos_writeback.sql`, and `05_otf_setup.sql` because `WITH OVERRIDE LOCATION ENDPOINT` is not supported on this version. Update the IP if your `HOST_IP` changes.
-- The time travel query in Demo 06 uses a hardcoded timestamp. If you regenerate the Iceberg table, update the timestamp in `06_otf_read_validation.sql` to match the new snapshot times shown by `TD_SNAPSHOTS()`.
+- **OTF write-back is not demonstrated.** `INSERT INTO lakehouse_iceberg.demo.sales_events` triggered a database engine bug on TD 20.00.28.81 and hasn't been retested on 20.00.31.105. NOS write-back (`WRITE_NOS`) works.
+- **Literal values in the SQL.** `HOST_IP` appears in `02_nos_foreign_table.sql`, `04_nos_writeback.sql` and `05_otf_setup.sql` (`CATALOG_LOCATION`, `IDP_LOCATION`, `STORAGE_ENDPOINT`). Silo credentials appear in `01`, `04` and `05`, and the Polaris service credentials in `05`. Update them whenever `.env` changes.
+- **Hardcoded time-travel timestamp** in Demo 06. Update it after every `create_iceberg.py` run (see query 6 above).
+- **Polaris catalog endpoint.** The catalog's external S3 endpoint is taken from `HOST_IP` when the catalog is created and never changes afterwards. Teradata doesn't depend on it, because the DATALAKE sets `STORAGE_ENDPOINT` itself. `create_iceberg.py`, however, uses the vended endpoint. After a `HOST_IP` change, recreate the catalog (e.g. `docker compose down -v`).
+
+See [known-issues.md](known-issues.md) for details.

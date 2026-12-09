@@ -1,330 +1,319 @@
 # Teradata Local Lakehouse with Apache Polaris
 
-A Docker Compose-based development environment for building a local data lakehouse using Teradata, Apache Polaris (Iceberg REST catalog), and Silo (S3-compatible object storage).
+A Docker Compose environment that stands up a local data lakehouse next to an external Teradata system, using **Apache Polaris** as the Iceberg REST catalog and **Silo** as S3-compatible object storage.
 
-## Overview
+It demonstrates two ways Teradata can work with data in object storage:
 
-This project provides a containerized lakehouse foundation that integrates:
-- **Teradata Database** — External relational database (configured via `.env`)
-- **Silo** — S3-compatible object storage for data lake files
-- **Apache Polaris** — Iceberg REST catalog for cataloging data lake tables, backed by PostgreSQL
-- **TTU (Teradata Tools & Utilities)** — Tools and scripts for efficient data movement between systems including Teradata Parallel Transporter (TPT) and Teradata BTEQ
+- **NOS (Native Object Storage)** — foreign-table reads of raw Parquet files, and write-back with `WRITE_NOS`. No catalog involved.
+- **OTF (Open Table Format)** — reading an Iceberg table registered in Polaris through a Teradata `DATALAKE` object, including snapshot history and time travel.
 
-It demonstrates two ways Teradata can access data stored in object storage:
-- **NOS (Native Object Storage)** — direct foreign-table reads/writes of raw Parquet files, no catalog involved.
-- **OTF (Open Table Format)** — reading an Iceberg table registered in Polaris via a `DATALAKE` object, including snapshot history and time travel.
+**Last verified:** full `./reset_demo.sh && ./run_demo.sh` pass on 2026-12-09 against Teradata **20.00.31.105** (TDExpress), `apache/polaris:latest` and `pgsty/silo` `RELEASE.2026-12-07T07-00-00Z`. Earlier passes used TD 20.00.28.81.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph host["Docker host (docker compose, network demo-net)"]
+    silo[("Silo<br/>S3 API :9000<br/>console :9001")]
+    polaris["Apache Polaris<br/>REST catalog :8181<br/>mgmt + health :8182"]
+    pg[("PostgreSQL<br/>polaris-db")]
+    setup["polaris-setup<br/>(one-shot bootstrap)"]
+    tpt["tpt<br/>(BTEQ runner)"]
+  end
+  py["Host Python scripts<br/>generate_data.py<br/>create_iceberg.py"]
+  td[("Teradata Database<br/>(external, TD_HOST)")]
+
+  polaris --> pg
+  polaris -- "table metadata" --> silo
+  setup -- "catalog, principal,<br/>roles, namespace" --> polaris
+  py -- "Parquet (localhost:9000)" --> silo
+  py -- "Iceberg commits (localhost:8181)" --> polaris
+  tpt -- "BTEQ :1025" --> td
+  td -- "NOS: HOST_IP:9000" --> silo
+  td -- "OTF catalog + OAuth: HOST_IP:8181" --> polaris
+  td -- "OTF data files: HOST_IP:9000" --> silo
+```
+
+Two address spaces matter:
+
+- **`localhost`**: the host scripts (`run_demo.sh`, `reset_demo.sh`, `scripts/*.py`) run on the Docker host and talk to Silo/Polaris via `localhost`.
+- **`HOST_IP`**: Teradata runs elsewhere on the network and reaches Silo and Polaris through the Docker host's LAN IP. Teradata needs inbound access to **9000** (Silo) and **8181** (Polaris).
+
+> `docs/Local-Lakehouse-Docker.png` is the original diagram from the Hive Metastore/MinIO version of this project and is no longer accurate.
 
 ## Prerequisites
 
 - **Docker & Docker Compose** — [Install Docker](https://docs.docker.com/get-docker/)
-- **Python 3.9+** with pip — for the data generation and Iceberg setup scripts
-- **Teradata Database** — Running externally (on-premises, cloud, or VM)
-- **Host Machine IP** — Accessible from the Teradata system (for NOS foreign tables and OTF)
+- **Python 3.9+** with pip, plus `curl` and `nc` on the host (used by `run_demo.sh`)
+- **Teradata Database 20.x with OTF enabled**, running externally (on-prem, cloud, or a TDExpress VM). For TDExpress, see [Teradata Express setup](#teradata-express-setup).
+- **Network path from Teradata to the Docker host** on TCP 9000 and 8181. On a Windows/WSL2 host this needs extra firewall configuration — see [Docker host on Windows / WSL2](#docker-host-on-windows--wsl2).
 
+## Quick Start
 
-## Running the Demo
-
-See [docs/demo-walkthrough.md](docs/demo-walkthrough.md) for a full explanation of each demo step, what objects are created, and what to look for in the output.
+### 1. Configure `.env`
 
 ```bash
-./run_demo.sh    # run the full demo end-to-end
-./reset_demo.sh  # tear down and re-run cleanly
+cp .env.example .env
+nano .env   # or your preferred editor
 ```
+
+```env
+# Docker host IP reachable from Teradata (find with: ip addr show | grep '192.168')
+HOST_IP=<your-docker-host-ip>
+
+# Teradata (external)
+TD_HOST=<your-teradata-host>
+TD_USER=<your-username>
+TD_PASSWORD=<your-password>
+
+# Silo (defaults shown)
+MINIO_ROOT_USER=minioadmin
+MINIO_ROOT_PASSWORD=minioadmin
+
+# Apache Polaris
+POLARIS_ROOT_CLIENT_SECRET=<your-root-secret>
+POLARIS_SERVICE_CLIENT_ID=<service-client-id>
+POLARIS_SERVICE_CLIENT_SECRET=<your-service-secret>
+POLARIS_DB_PASSWORD=<your-db-password>
+```
+
+See [Environment Variables Reference](#environment-variables-reference) for everything else.
+
+### 2. Make the Teradata SQL match `.env`
+
+The BTEQ scripts in `sql/teradata/` are plain SQL with **literal values**: Teradata 20.x doesn't support `WITH OVERRIDE LOCATION ENDPOINT`, and the scripts aren't templated. Before the first run, and whenever `HOST_IP` or a credential changes, update:
+
+| Value | Where it appears |
+|---|---|
+| `HOST_IP` | `02_nos_foreign_table.sql` (`LOCATION`), `04_nos_writeback.sql` (2 × `LOCATION`), `05_otf_setup.sql` (`CATALOG_LOCATION`, `IDP_LOCATION`, `STORAGE_ENDPOINT`) |
+| Silo user/password | `01_nos_authorization.sql`, `04_nos_writeback.sql`, `05_otf_setup.sql` (`minio_storage_auth`) |
+| `POLARIS_SERVICE_CLIENT_ID` / `SECRET` | `05_otf_setup.sql` (`polaris_catalog_auth` `USER` / `PASSWORD`) |
+| `POLARIS_CATALOG_NAME` | `05_otf_setup.sql` (`CATALOG_NAME`) |
+
+```bash
+grep -nE "192\.168|minioadmin|USER  |PASSWORD '|CATALOG_NAME" sql/teradata/*.sql
+```
+
+### 3. Install Python dependencies
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate   # optional
+pip install -r requirements.txt
+```
+
+### 4. Start services
+
+```bash
+docker compose up -d
+docker compose ps
+```
+
+`docker compose up -d` starts Silo, creates the `raw` and `iceberg` buckets (`silo-init`), starts PostgreSQL and Polaris, then runs `polaris-setup` once to bootstrap the catalog. `run_demo.sh` also runs `polaris-setup` if it hasn't completed yet.
+
+### 5. Run the demo
+
+```bash
+./run_demo.sh    # full demo end-to-end
+./reset_demo.sh  # drop everything the demo created, so it can be re-run cleanly
+```
+
+[docs/demo-walkthrough.md](docs/demo-walkthrough.md) explains each stage, the objects it creates and the expected output.
+
+> After each `create_iceberg.py` run (every `run_demo.sh`), the Iceberg snapshot timestamps change. Update the hardcoded time-travel timestamp in `06_otf_read_validation.sql` (see [Known Limitations](#known-limitations)).
 
 ## Teradata Express setup
 
-If you are using [**Teradata Express (TDExpress v20)**](https://downloads.teradata.com/download/database/teradata-express/vmware) as the Teradata instance, additional one-time configuration is required to enable Open Table Format (OTF) support for Demos 05–06.
+On [**Teradata Express (TDExpress v20)**](https://downloads.teradata.com/download/database/teradata-express/vmware), OTF needs one-time configuration before Demos 05–06 will work.
 
-See [docs/setup-td-express-20.md](docs/setup-td-express-20.md) for the full configuration guide, including:
+To check whether a node is already configured, copy `scripts/validate-otf-setup.sh` to the TDExpress node and run it there as root. It checks the Columnar licence flag, the 9 `TD_OTFDB` functions and the OTF feature flags. Exit code `0` means ready, `1` means setup is needed and `2` means the checks couldn't run.
+
+[docs/setup-td-express-20.md](docs/setup-td-express-20.md) has the full guide:
 
 - OTF feature flags (`JavaOTFFlags`, `NativeOTFFlags`, `DisableMOTF`, `ColumnarPurchased`)
 - NOS / object storage flags (HTTP mode, path-style S3 addressing)
 - Optimizer and pipeline performance flags
-- Step-by-step `dbscontrol` commands and validation queries
-
-## Quick Start
-
-### 1. Clone & Configure
-
-```bash
-# Copy environment template
-cp .env.example .env
-
-# Edit with your settings
-nano .env  # or your preferred editor
-```
-
-### 2. Set Required Variables in `.env`
-
-```env
-# Docker host IP (reachable from Teradata — find with: ip addr show | grep '192.168')
-HOST_IP=<your-docker-host-ip>
-
-# Teradata credentials (external database)
-TD_HOST=<your-teradata-host>
-TD_USER=<your-username>
-TD_PASSWORD=<your-password>
-TD_DATABASE=lakehouse_demo
-
-# Silo credentials (optional, defaults provided)
-MINIO_ROOT_USER=minioadmin
-MINIO_ROOT_PASSWORD=minioadmin
-
-# Apache Polaris (required)
-POLARIS_ROOT_CLIENT_SECRET=<your-root-secret>
-POLARIS_SERVICE_CLIENT_SECRET=<your-service-secret>
-
-# PostgreSQL for Polaris metadata backend (required)
-POLARIS_DB_PASSWORD=<your-db-password>
-```
-
-**Note:** See `.env.example` for all available configuration options.
-
-### 3. Install Python Dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Start Services
-
-Start Silo only:
-```bash
-docker compose up -d silo silo-init
-```
-
-Start all services (Silo, Polaris, PostgreSQL, TPT):
-```bash
-docker compose up -d
-```
-
-Bootstrap the Polaris catalog (catalog, service principal, roles, `demo` namespace) — runs automatically the first time `run_demo.sh` is invoked, or manually:
-```bash
-docker compose run --rm polaris-setup
-```
-
-Verify services are running:
-```bash
-docker compose ps
-```
-
-Stop all services:
-```bash
-docker compose down
-```
+- `dbscontrol` commands, validation queries and diagnostics
 
 ## Service Details
 
-### Silo (S3-Compatible Object Store)
+### Silo (S3-compatible object store)
 
-**Purpose:** Provides S3-compatible storage for lakehouse data files.
-
-- **Image:** [`pgsty/silo`](https://github.com/pgsty/silo), a maintained, API-compatible fork of MinIO (the upstream `minio/minio` open-source image is no longer published). Pinned to a release tag; override with `SILO_IMAGE_TAG`. Silo keeps MinIO's `MINIO_*` environment variables, `/minio/*` routes and web console, so the variable names below are unchanged. The `mc` client is bundled in the image (`docker compose exec silo mc ...`).
-
-- **API Endpoint:** `http://localhost:9000` (or configured `MINIO_API_PORT`)
-- **Console UI:** `http://localhost:9001` (or configured `MINIO_CONSOLE_PORT`)
-- **Default Credentials:** minioadmin / minioadmin
-- **Storage Location:** Docker volume `silo-data:/data`
-- **Buckets:** `raw` (NOS Parquet files), `iceberg` (Iceberg warehouse)
+- **Image:** [`pgsty/silo`](https://github.com/pgsty/silo), a maintained, API-compatible fork of MinIO. The upstream `minio/minio` open-source image is no longer published. The tag is pinned; override it with `SILO_IMAGE_TAG`. Silo keeps MinIO's `MINIO_*` environment variables, `/minio/*` routes and web console, and bundles the `mc` client (`docker compose exec silo mc ...`).
+- **API:** `http://localhost:9000` (`MINIO_API_PORT`)
+- **Console:** `http://localhost:9001` (`MINIO_CONSOLE_PORT`)
+- **Credentials:** `minioadmin` / `minioadmin` by default
+- **Storage:** Docker volume `silo-data`
+- **Buckets:** `raw` (NOS Parquet files) and `iceberg` (Iceberg warehouse, `s3://iceberg/warehouse/`), created by `silo-init`
 
 ### Apache Polaris
 
-**Purpose:** Iceberg REST catalog — catalogs all Iceberg tables and namespaces for the OTF path.
-
-- **REST Catalog API:** `http://localhost:8181/api/catalog`
-- **Management API / health check:** `http://localhost:8182` (`/q/health`)
-- **Backend:** PostgreSQL (`polaris` schema, service `polaris-db`)
+- **Image:** `apache/polaris:latest`
+- **REST catalog API:** `http://localhost:8181/api/catalog` (OAuth2 token endpoint: `/api/catalog/v1/oauth/tokens`, realm `default-realm`)
+- **Management API / health:** `http://localhost:8182` (`/q/health`)
+- **Backend:** PostgreSQL (`polaris-db`). Catalog state survives restarts.
 - **Root principal:** bootstrapped from `POLARIS_ROOT_CLIENT_ID` / `POLARIS_ROOT_CLIENT_SECRET`
-- **Service principal:** created by `polaris-setup`; used by `create_iceberg.py` and Teradata's `DATALAKE` object. Some Polaris versions ignore the requested `clientId`/`clientSecret` and issue their own — `polaris-setup` detects this and prints the actual issued credentials, which must then be reflected in `.env` and `sql/teradata/05_otf_setup.sql`.
 
-### PostgreSQL (Polaris Backend)
+### polaris-setup (one-shot bootstrap)
 
-**Purpose:** Stores Polaris catalog metadata so it survives container restarts.
+`docker/polaris-setup/setup.sh` runs in a `curlimages/curl` container. It's idempotent, so it's safe to re-run with `docker compose run --rm polaris-setup`. It:
 
-- **Service Name:** `polaris-db`
-- **Default Credentials:** `polaris` / configured password
-- **Database:** `polaris`
+1. Creates the catalog `POLARIS_CATALOG_NAME` with S3 storage at `s3://iceberg/warehouse/`. The external endpoint is `http://HOST_IP:9000`, the internal endpoint is `http://silo:9000`, and path-style access is on.
+2. Creates the service principal `pyiceberg_service`, then **resets its credentials to `POLARIS_SERVICE_CLIENT_ID` / `SECRET` from `.env`** on every run. Polaris ignores the credentials supplied at creation time, so `.env` stays authoritative through this reset.
+3. Creates the `service_role` principal role and the `catalog_admin` catalog role, grants `CATALOG_MANAGE_CONTENT`, and wires the roles to the principal.
+4. Authenticates as the service principal and creates the `demo` namespace.
 
-### TTU (Teradata Tools & Utilities)
+The service principal is used by both `create_iceberg.py` and Teradata's `DATALAKE` object.
 
-**Purpose:** Provides the `bteq` binary used to run all Teradata SQL scripts. Started automatically by `run_demo.sh`.
+> The catalog's storage endpoint is fixed when the catalog is created. If `HOST_IP` changes later, the catalog keeps the old value. See [docs/known-issues.md](docs/known-issues.md).
 
-- **Image:** `teradata/tpt:latest`
-- **Volumes:** `./tpt/tbuild`, `./tpt/scripts`, `./data` (mounted into container)
-- **Note:** Requires `accept_license: "Y"` environment variable
+### PostgreSQL (Polaris backend)
 
-## Architecture
+- **Service:** `polaris-db` (`postgres:15`), volume `polaris-db-data`
+- **Database / user:** `polaris` / `POLARIS_DB_USER` (default `polaris`)
 
-![Architecture Diagram](docs/Local-Lakehouse-Docker.png)
+### tpt (Teradata Tools & Utilities)
 
-> **Note:** This diagram predates the Hive Metastore → Apache Polaris migration and may still depict Hive/MySQL. Treat the Service Details and Project Structure sections above/below as the source of truth until it's redrawn.
+Provides the `bteq` binary that `run_demo.sh` and `reset_demo.sh` use to run SQL against `TD_HOST`. Both scripts start the container if it isn't running.
+
+- **Image:** `teradata/tpt:latest` (requires `accept_license: "Y"`)
+- **Volumes:** `./tpt/tbuild`, `./tpt/scripts`, `./data`
 
 ## Project Structure
 
 ```
 .
-├── README.md                    # This file
-├── docker-compose.yml           # Docker services definition
-├── .env.example                 # Environment variables template
-├── .env                         # Local configuration (git-ignored)
-├── requirements.txt             # Python dependencies
+├── README.md
+├── docker-compose.yml           # Silo, silo-init, polaris-db, polaris, polaris-setup, tpt
+├── .env.example                 # Environment template (copy to .env, git-ignored)
+├── requirements.txt             # Python deps for the host scripts
 ├── run_demo.sh                  # End-to-end demo runner
-├── reset_demo.sh                # Tear down and reset for re-run
+├── reset_demo.sh                # Drop all demo objects/data for a clean re-run
 ├── docker/
-│   └── polaris-setup/           # One-shot Polaris bootstrap script
-│       └── setup.sh
+│   └── polaris-setup/setup.sh   # One-shot Polaris bootstrap
 ├── docs/
-│   ├── demo-walkthrough.md      # Step-by-step demo explanation
-│   └── setup-td-express-20.md  # TDExpress OTF configuration guide
+│   ├── demo-walkthrough.md      # Stage-by-stage demo explanation
+│   ├── setup-td-express-20.md   # TDExpress OTF configuration guide
+│   ├── known-issues.md          # Open issues and resolved-issue history
+│   └── Local-Lakehouse-Docker.png  # Legacy (Hive/MinIO-era) diagram
 ├── scripts/
-│   ├── generate_data.py         # Generates Parquet data → Silo
-│   └── create_iceberg.py        # Creates Iceberg table in Apache Polaris
-├── sql/teradata/                # BTEQ scripts (run in order by run_demo.sh)
-│   ├── 00_setup_database.sql
-│   ├── 01_nos_authorization.sql
-│   ├── 02_nos_foreign_table.sql
-│   ├── 03_nos_read_validation.sql
-│   ├── 04_nos_writeback.sql
-│   ├── 05_otf_setup.sql
-│   └── 06_otf_read_validation.sql
-├── data/                        # Local data staging (mounted into TPT container)
-└── tpt/                         # TPT scripts and build artefacts (mounted into TPT container)
+│   ├── generate_data.py         # Raw Parquet → s3://raw/sales_events/ (NOS)
+│   ├── create_iceberg.py        # Iceberg table demo.sales_events via Polaris (OTF)
+│   └── validate-otf-setup.sh    # Run ON the TDExpress node: is OTF configured?
+└── sql/teradata/                # BTEQ scripts, run in order by run_demo.sh
+    ├── 00_setup_database.sql
+    ├── 01_nos_authorization.sql
+    ├── 02_nos_foreign_table.sql
+    ├── 03_nos_read_validation.sql
+    ├── 04_nos_writeback.sql
+    ├── 05_otf_setup.sql
+    └── 06_otf_read_validation.sql
 ```
+
+`data/` and `tpt/` are created on demand as bind mounts for the tpt container.
 
 ## Common Tasks
 
-### View Silo Console
-
 ```bash
-open http://localhost:9001
-# Or navigate to http://<your-host>:9001
-```
+# Logs
+docker compose logs -f polaris          # or silo, polaris-db, polaris-setup
 
-### Check Service Logs
+# Health
+curl -sf http://localhost:8182/q/health               # Polaris
+curl -sf http://localhost:9000/minio/health/live      # Silo
 
-```bash
-# All services
-docker compose logs -f
-
-# Specific service
-docker compose logs -f silo
-docker compose logs -f polaris
-docker compose logs -f polaris-db
-```
-
-### Check Polaris Health
-
-```bash
-curl -sf http://localhost:8182/q/health
-```
-
-### Re-run Polaris Bootstrap
-
-```bash
+# Re-run the Polaris bootstrap (also re-pins service principal credentials)
 docker compose run --rm polaris-setup
-```
 
-### Stop Individual Service
+# Browse buckets
+open http://localhost:9001     # Silo console
 
-```bash
-docker compose stop silo
-```
-
-### Reset the Demo
-
-Drop all Teradata objects, Silo data, and the Polaris `demo` namespace so the demo can be re-run cleanly:
-
-```bash
+# Reset demo state (Teradata objects, Silo buckets, Polaris demo namespace)
 ./reset_demo.sh
-```
 
-### Full Environment Teardown
-
-Remove all containers and volumes (deletes all Silo and Polaris/PostgreSQL data):
-
-```bash
+# Full teardown: removes containers AND volumes (all Silo + Polaris data)
 docker compose down -v
 docker compose up -d
 ```
 
-## Networking
+**Check that Teradata can reach the Docker host.** Run this from the Teradata node:
 
-- **Network Name:** `demo-net` (bridge)
-- **Services communicate** internally by hostname (e.g., `polaris`, `silo`, `polaris-db`)
-- **External access** via localhost and configured ports
-- **Teradata connectivity** uses `HOST_IP` environment variable for NOS foreign tables and OTF
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://<HOST_IP>:9000/minio/health/live   # expect 200
+curl -s -o /dev/null -w "%{http_code}\n" http://<HOST_IP>:8181/api/catalog/v1/config # expect 401
+```
 
-## Logging
+`run_demo.sh` checks only that the host can reach Silo, Polaris and Teradata. It doesn't test the Teradata → `HOST_IP` path, so a failure there first shows up as a hang or timeout in BTEQ.
 
-- Default logging driver: `json-file`
-- Max log size: 10MB per file
-- Max log files: 3 per service
+## Docker host on Windows / WSL2
+
+If Docker runs under WSL2, Teradata on the LAN can't reach the containers by default. The setup that works (verified 2026-12-09):
+
+1. **Mirrored networking** (Windows 11 22H2+): put this in `%UserProfile%\.wslconfig`, then run `wsl --shutdown` from Windows (not from inside WSL):
+   ```ini
+   [wsl2]
+   networkingMode=mirrored
+   ```
+   `HOST_IP` is then the Windows host's LAN IP.
+2. **Inbound firewall rules**, from an *elevated* PowerShell. You need both a Windows Defender rule and a Hyper-V firewall rule, because WSL's mirrored-mode Hyper-V firewall blocks inbound traffic by default:
+   ```powershell
+   New-NetFirewallRule -DisplayName "Lakehouse 9000-9001 LAN" -Direction Inbound -Protocol TCP -LocalPort 9000,9001 -Action Allow -Profile Any
+   New-NetFirewallRule -DisplayName "Polaris 8181-8182 LAN"   -Direction Inbound -Protocol TCP -LocalPort 8181,8182 -Action Allow -Profile Any
+   New-NetFirewallHyperVRule -Name "WSL-Lakehouse-In" -DisplayName "WSL lakehouse ports" -Direction Inbound `
+     -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts 8181,8182,9000,9001 -Action Allow
+   ```
+   The `VMCreatorId` is WSL's. Confirm it with `Get-NetFirewallHyperVVMSetting`.
+
+DHCP can change the Windows host's LAN IP. When it does, update `HOST_IP`, the SQL scripts (Quick Start step 2), and the Polaris catalog endpoint (see known issues). History: [docs/known-issues.md](docs/known-issues.md) items 1–2.
 
 ## Troubleshooting
 
-### Silo health check fails
-```bash
-# Check Silo container logs
-docker compose logs silo
-
-# Restart Silo
-docker compose restart silo
-```
-
-### Cannot connect to Teradata
-- Verify `TD_HOST`, `TD_USER`, `TD_PASSWORD` in `.env`
-- Ensure Teradata system can reach `HOST_IP` on your Docker host
-- Check firewall rules between systems
-
-### Polaris health check fails / `polaris-setup` errors
-- Verify PostgreSQL is running: `docker compose ps polaris-db`
-- Check Polaris logs: `docker compose logs polaris`
-- Check bootstrap logs: `docker compose logs polaris-setup`
-- Restart Polaris: `docker compose restart polaris`
-
-### OTF queries fail with authentication errors
-- Polaris does not always honor the `POLARIS_SERVICE_CLIENT_ID`/`SECRET` requested at principal creation — it may issue its own instead.
-- Re-run `docker compose run --rm polaris-setup` and check its final output for the actual issued credentials.
-- Update `POLARIS_SERVICE_CLIENT_ID`/`SECRET` in `.env` **and** the literal `USER`/`PASSWORD` in `sql/teradata/05_otf_setup.sql` to match.
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| BTEQ hangs on `CREATE FOREIGN TABLE` (step 02) | Teradata can't reach `HOST_IP:9000` | Check with `curl` from the Teradata node; open the firewall (see [WSL2](#docker-host-on-windows--wsl2)) |
+| `Error 7825 ... ICEBERG_IMPORT ... Connect to http://<HOST_IP>:8181 failed: Connection timed out` (step 05) | Port 8181 blocked between Teradata and the host | Open 8181 inbound |
+| `create_iceberg.py` fails with `401` / `unauthorized_client` | Service principal credentials don't match `.env` | `docker compose run --rm polaris-setup` (re-pins them) |
+| OTF query fails with `Error 6321 OTF Error ... Service: S3, Status Code: 403` | `DATALAKE` is missing `STORAGE_ENDPOINT`, so Teradata sends reads to real AWS S3 | Keep `STORAGE_ENDPOINT`, `S3_PATH_STYLE_ACCESS('true')` and `S3_SSL_ENABLED('false')` in `05_otf_setup.sql` |
+| Filtered OTF query fails with `Error 4952 ... Error while decompressing AVRO data` | Iceberg manifests written with PyIceberg's deflate codec | `create_iceberg.py` sets `write.avro.compression-codec=null`; rebuild the table |
+| `create_iceberg.py` fails with `400` in `table_exists` after a reset | Stale table entry left in Polaris | Fixed in `reset_demo.sh` (falls back to a non-purge drop); re-run `./reset_demo.sh` |
+| `Error 6301` on `SELECT` while `HELP DATALAKE` works | OTF functions/flags missing on Teradata | [setup-td-express-20.md](docs/setup-td-express-20.md) diagnostics, `validate-otf-setup.sh` |
+| Time-travel query returns 0 rows or an error | Hardcoded timestamp predates the current snapshots | Update it from `TD_SNAPSHOTS()` output |
+| Polaris unhealthy / `polaris-setup` errors | DB not up, or bad root secret | `docker compose ps polaris-db`, `docker compose logs polaris polaris-setup` |
+| Cannot connect to Teradata | `TD_HOST` / credentials / firewall | Check `.env`; `nc -zv <TD_HOST> 1025` |
 
 ## Known Limitations
 
-- **OTF write-back is not supported** on TD 20.00.28.81 — `INSERT INTO` an Iceberg table via `DATALAKE` triggers a database engine bug. Use NOS write-back (`WRITE_NOS`) instead.
-- The Silo host/port are hardcoded in several SQL scripts (`02_nos_foreign_table.sql`, `04_nos_writeback.sql`, `05_otf_setup.sql`) because `WITH OVERRIDE LOCATION ENDPOINT` isn't supported on this TD version — update them if `HOST_IP` changes.
-- The time-travel query in `06_otf_read_validation.sql` uses a hardcoded snapshot timestamp that must be updated after any `create_iceberg.py` re-run.
+- **Literal values in SQL:** the Teradata scripts embed `HOST_IP`, Silo credentials and the Polaris service credentials (see [Quick Start step 2](#2-make-the-teradata-sql-match-env)).
+- **Time-travel timestamp is hardcoded** in `06_otf_read_validation.sql` and must be updated after every `create_iceberg.py` run. It has to fall between the 5th and 6th snapshot times shown by `TD_SNAPSHOTS()`.
+- **OTF write-back is not demonstrated.** `INSERT INTO` an Iceberg table via `DATALAKE` triggered a database engine bug on TD 20.00.28.81 and hasn't been retested on 20.00.31.105. The demo uses NOS write-back (`WRITE_NOS`) instead.
+- **Polaris catalog storage endpoint is set once.** It's set from `HOST_IP` when the catalog is created and doesn't change afterwards; `polaris-setup` doesn't detect drift.
+- **`TD_DATABASE` is informational:** the SQL scripts always use `lakehouse_demo`.
 
-See [docs/demo-walkthrough.md](docs/demo-walkthrough.md#known-limitations) for full details.
-
-For open investigations from the most recent test pass — including a WSL2
-networking issue currently blocking NOS/OTF end-to-end validation on some
-dev machines — see [docs/known-issues.md](docs/known-issues.md).
+See [docs/known-issues.md](docs/known-issues.md) for details and history.
 
 ## Environment Variables Reference
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `HOST_IP` | ✓ | — | Docker host IP (reachable from Teradata) |
-| `TD_HOST` | ✓ | — | Teradata database hostname/IP |
-| `TD_USER` | ✓ | — | Teradata username |
+| Variable | Required | Default | Used by |
+|----------|----------|---------|---------|
+| `HOST_IP` | ✓ | — | Docker host IP reachable from Teradata; Polaris catalog's external S3 endpoint. Must also be written into the SQL scripts. |
+| `TD_HOST` | ✓ | — | Teradata hostname/IP (BTEQ logon, connectivity check) |
+| `TD_USER` | ✓ | — | Teradata user (needs `CREATE DATABASE`, `DATALAKE` and `TD_SERVER_DB` authorization rights; `dbc` on TDExpress) |
 | `TD_PASSWORD` | ✓ | — | Teradata password |
-| `TD_DATABASE` | — | lakehouse_demo | Teradata database name |
-| `MINIO_ROOT_USER` | — | minioadmin | Silo admin username |
-| `MINIO_ROOT_PASSWORD` | — | minioadmin | Silo admin password |
-| `MINIO_API_PORT` | — | 9000 | Silo API port |
-| `MINIO_CONSOLE_PORT` | — | 9001 | Silo console port |
-| `SILO_IMAGE_TAG` | — | RELEASE.2026-12-07T07-00-00Z | `pgsty/silo` image tag |
-| `POLARIS_ROOT_CLIENT_ID` | — | root | Polaris root admin principal client ID |
-| `POLARIS_ROOT_CLIENT_SECRET` | ✓ | — | Polaris root admin principal client secret |
-| `POLARIS_CATALOG_NAME` | — | lakehouse_catalog | Polaris catalog name |
-| `POLARIS_SERVICE_CLIENT_ID` | — | pyiceberg_service | Service principal client ID (used by scripts + Teradata) |
-| `POLARIS_SERVICE_CLIENT_SECRET` | ✓ | — | Service principal client secret |
-| `POLARIS_DB_USER` | — | polaris | Polaris Postgres backend username |
-| `POLARIS_DB_PASSWORD` | ✓ | — | Polaris Postgres backend password |
+| `TD_DATABASE` | — | `lakehouse_demo` | Passed to the tpt container only; SQL uses `lakehouse_demo` |
+| `MINIO_ROOT_USER` | — | `minioadmin` | Silo admin user (Silo keeps MinIO's variable names) |
+| `MINIO_ROOT_PASSWORD` | — | `minioadmin` | Silo admin password |
+| `MINIO_API_PORT` | — | `9000` | Silo S3 API port |
+| `MINIO_CONSOLE_PORT` | — | `9001` | Silo console port |
+| `SILO_IMAGE_TAG` | — | `RELEASE.2026-12-07T07-00-00Z` | `pgsty/silo` image tag |
+| `POLARIS_ROOT_CLIENT_ID` | — | `root` | Polaris root principal client ID |
+| `POLARIS_ROOT_CLIENT_SECRET` | ✓ | — | Polaris root principal secret (bootstrap, `reset_demo.sh`) |
+| `POLARIS_CATALOG_NAME` | — | `lakehouse_catalog` | Polaris catalog name (also `CATALOG_NAME` in `05_otf_setup.sql`) |
+| `POLARIS_SERVICE_CLIENT_ID` | — | `pyiceberg_service` | Service principal client ID; pinned by `polaris-setup`; used by `create_iceberg.py` and `05_otf_setup.sql` |
+| `POLARIS_SERVICE_CLIENT_SECRET` | ✓ | — | Service principal secret (same consumers) |
+| `POLARIS_DB_USER` | — | `polaris` | Polaris PostgreSQL user |
+| `POLARIS_DB_PASSWORD` | ✓ | — | Polaris PostgreSQL password |
+
+Polaris ports 8181/8182 are fixed in `docker-compose.yml`.
 
 ## License
 
 [Add your license information here]
-
-## Support
-
-For issues or questions, refer to the Docker Compose logs or consult the Teradata and Apache Polaris documentation.
