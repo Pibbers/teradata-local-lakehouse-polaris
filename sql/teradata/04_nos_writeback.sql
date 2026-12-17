@@ -19,6 +19,9 @@ REPLACE AUTHORIZATION lakehouse_demo.minio_write_auth
   USER     'minioadmin'
   PASSWORD 'minioadmin';
 
+COMMENT ON AUTHORIZATION lakehouse_demo.minio_write_auth AS 'Silo S3 object store in Docker: WRITE_NOS';
+
+
 -- Write NORTH region rows to Silo using WRITE_NOS TVF.
 -- Returns one row per Parquet file written with NodeId, AmpId, Sequence,
 -- ObjectName (full S3 path), ObjectSize (bytes), RecordCount.
@@ -30,7 +33,7 @@ SELECT * FROM WRITE_NOS (
     WHERE  region = 'NORTH'
   )
   USING
-  LOCATION   ('/s3/192.168.1.242:9000/raw/sales_events_north_export/')
+  LOCATION   ('/s3/192.168.1.210:9000/raw/sales_events_north_export/')
   AUTHORIZATION (minio_write_auth)
   STOREDAS   ('PARQUET')
   COMPRESSION ('SNAPPY')
@@ -53,7 +56,7 @@ CREATE FOREIGN TABLE lakehouse_demo.sales_events_nos_out_verify
 )
 USING
 (
-  LOCATION ('/s3/192.168.1.242:9000/raw/sales_events_north_export/')
+  LOCATION ('/s3/192.168.1.210:9000/raw/sales_events_north_export/')
   STOREDAS ('PARQUET')
 );
 

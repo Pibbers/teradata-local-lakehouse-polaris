@@ -27,6 +27,11 @@
 -- Suppress "object not found" on DROP DATALAKE so re-runs are safe
 .SET ERRORLEVEL 3807 SEVERITY 0
 
+-- CREATE DATALAKE needs CREATE SERVER on TD_SERVER_DB. DBC owns the database
+-- but does not hold this right by default on TDExpress (Failure 3524).
+-- If TD_USER in .env is not dbc, have DBC run this for that user instead.
+GRANT CREATE SERVER ON TD_SERVER_DB TO dbc;
+
 -- Auth objects for DATALAKE must be in TD_SERVER_DB
 DATABASE TD_SERVER_DB;
 
@@ -38,14 +43,18 @@ DATABASE TD_SERVER_DB;
 -- match POLARIS_SERVICE_CLIENT_ID / POLARIS_SERVICE_CLIENT_SECRET in .env.
 REPLACE AUTHORIZATION polaris_catalog_auth
   AS DEFINER TRUSTED
-  USER     '8f944c70d19e4a46'
-  PASSWORD '6b415573b2343a66f1a2b569c3982ec3';
+  USER     'pyiceberg_service'
+  PASSWORD 'secret';
+
+COMMENT ON AUTHORIZATION TD_SERVER_DB.polaris_catalog_auth AS 'Apache Polaris REST catalogue in Docker (OAuth)';
 
 -- Silo / S3 storage credentials
 REPLACE AUTHORIZATION minio_storage_auth
   AS DEFINER TRUSTED
   USER     'minioadmin'
   PASSWORD 'minioadmin';
+
+COMMENT ON AUTHORIZATION TD_SERVER_DB.minio_storage_auth AS 'Silo S3 object store in Docker';
 
 -- Switch back to user database before DROP/CREATE DATALAKE
 DATABASE lakehouse_demo;
@@ -71,20 +80,22 @@ CREATE DATALAKE lakehouse_iceberg
 USING
   CATALOG_TYPE      ('rest')
   REST_CATALOG_TYPE ('polaris')
-  CATALOG_LOCATION  ('http://192.168.1.242:8181/api/catalog/')
+  CATALOG_LOCATION  ('http://192.168.1.210:8181/api/catalog/')
   CATALOG_NAME      ('lakehouse_catalog')
   CATALOG_HEADERS   ('{"Polaris-Realm":"default-realm"}')
   IDP_TYPE          ('custom')
-  IDP_LOCATION      ('http://192.168.1.242:8181/api/catalog/v1/oauth/tokens')
+  IDP_LOCATION      ('http://192.168.1.210:8181/api/catalog/v1/oauth/tokens')
   IDP_TOKEN_SCOPE   ('PRINCIPAL_ROLE:ALL')
   STORAGE_LOCATION     ('s3://iceberg/warehouse/')
   -- Without STORAGE_ENDPOINT Teradata ignores the s3.endpoint Polaris
   -- vends and sends data-file reads to real AWS S3 (Error 6321, S3 403).
-  STORAGE_ENDPOINT     ('http://192.168.1.242:9000')
+  STORAGE_ENDPOINT     ('http://192.168.1.210:9000')
   S3_PATH_STYLE_ACCESS ('true')
   S3_SSL_ENABLED       ('false')
   STORAGE_REGION       ('us-east-1')
 TABLE FORMAT iceberg;
+
+COMMENT ON TD_SERVER_DB.lakehouse_iceberg AS 'Iceberg lakehouse on the local Docker stack (Polaris and Silo)';
 
 -- Verify: lists Polaris namespaces visible in the catalog.
 -- 'demo' appears after create_iceberg.py has run successfully.

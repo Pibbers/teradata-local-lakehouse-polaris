@@ -12,6 +12,8 @@ REPLACE AUTHORIZATION lakehouse_demo.minio_nos_auth
   USER     'minioadmin'
   PASSWORD 'minioadmin';
 
+COMMENT ON AUTHORIZATION lakehouse_demo.minio_nos_auth AS 'Silo S3 object store in Docker: NOS reads';
+
 -- Verify
 SELECT AuthorizationName
 FROM   dbc.AuthorizationsV
